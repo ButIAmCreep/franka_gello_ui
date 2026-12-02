@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: franka-upper-body-teleop:latest
+  image: ${TELEOP_RUNTIME_IMAGE:-franka-upper-body-teleop:latest}
   network_mode: host
   ipc: host
   # Default every non-FCI service to housekeeping CPUs.  Real robot services
@@ -185,7 +185,7 @@ services:
       - lychee_fr3_moveit_config
       - move_group.launch.py
       - robot_types:=['fr3','fr3']
-      - robot_ips:=['172.16.0.3','172.16.0.2']
+      - robot_ips:=['${MOVEIT_LEFT_ROBOT_IP:-172.16.0.3}','${MOVEIT_RIGHT_ROBOT_IP:-172.16.0.2}']
       - move_group_log_level:=warn
 
   preset-ik:
@@ -335,6 +335,18 @@ services:
     profiles: [tools]
     stdin_open: true
     tty: true
+    command: bash
+
+  camera-preview:
+    <<: *runtime
+    profiles: [camera-preview]
+    privileged: true
+    stdin_open: true
+    tty: true
+    volumes:
+      - ..:/workspace/franka_upper_body_teleop
+      - ${TELEOP_DATA_ROOT:?Missing TELEOP_DATA_ROOT in docker/.env}:/data
+      - /dev:/dev
     command: bash
 
   data-collection:

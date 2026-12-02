@@ -23,10 +23,16 @@ class ValidatedCommand:
 
 class CommandSafetyGate:
     def __init__(self, max_joint_speed, max_initial_delta, nominal_dt,
-                 contact_torque_thresholds):
+                 contact_torque_thresholds, max_joint_acceleration=None):
         if max_joint_speed <= 0 or max_initial_delta <= 0 or nominal_dt <= 0:
             raise ValueError("Safety limits must be positive.")
         self.max_joint_speed = float(max_joint_speed)
+        if max_joint_acceleration is not None:
+            max_joint_acceleration = float(max_joint_acceleration)
+            if not np.isfinite(max_joint_acceleration) or max_joint_acceleration <= 0:
+                raise ValueError("acceleration limit must be finite and positive.")
+        self.max_joint_acceleration = max_joint_acceleration
+        self.last_velocity = {side: np.zeros(7) for side in SIDES}
         self.max_initial_delta = float(max_initial_delta)
         self.nominal_dt = float(nominal_dt)
         # Contact gating: a joint whose measured external torque exceeds its
@@ -61,6 +67,7 @@ class CommandSafetyGate:
     def reset(self):
         for side in SIDES:
             self.active[side] = False
+            self.last_velocity[side] = np.zeros(7)
             self.last_output[side] = None
             self.last_time[side] = None
             self.pressing_joints[side] = ()
@@ -91,6 +98,7 @@ class CommandSafetyGate:
             offset = 0 if side == "left" else 7
             if side not in active_sides:
                 self.active[side] = False
+                self.last_velocity[side] = np.zeros(7)
                 self.last_output[side] = None
                 self.last_time[side] = None
                 self.pressing_joints[side] = ()
@@ -122,6 +130,7 @@ class CommandSafetyGate:
                 # this side (2026-07-29 a rejected right re-engage froze the
                 # left arm too, because the whole message was discarded).
                 self.active[side] = False
+                self.last_velocity[side] = np.zeros(7)
                 self.last_output[side] = None
                 self.last_time[side] = None
                 self.pressing_joints[side] = ()
@@ -132,6 +141,21 @@ class CommandSafetyGate:
             command = self.last_output[side] + np.clip(
                 target - self.last_output[side], -max_step, max_step
             )
+            if self.max_joint_acceleration is not None:
+                distance = target - self.last_output[side]
+                acceleration = self.max_joint_acceleration
+                braking_speed = np.sqrt((acceleration * dt) ** 2 + 2 * acceleration * np.abs(distance)) - acceleration * dt
+                velocity = np.sign(distance) * np.minimum(self.max_joint_speed, braking_speed)
+                velocity = np.clip(velocity, self.last_velocity[side] - acceleration * dt,
+                                   self.last_velocity[side] + acceleration * dt)
+                command = self.last_output[side] + velocity * dt
+                if np.any(command < LOWER_LIMITS[offset:offset + 7]) or np.any(command > UPPER_LIMITS[offset:offset + 7]):
+                    self.active[side] = False
+                    self.last_output[side] = None
+                    self.last_time[side] = None
+                    self.last_velocity[side] = np.zeros(7)
+                    self.side_faults.append(f"{side} acceleration-limited output exceeds FR3 joint limits.")
+                    continue
             torques = (external_torques or {}).get(side)
             if torques is not None:
                 torques = np.asarray(torques, dtype=float)
@@ -151,6 +175,7 @@ class CommandSafetyGate:
                 )
             else:
                 self.pressing_joints[side] = ()
+            self.last_velocity[side] = (command - self.last_output[side]) / dt
             self.last_output[side] = command
             self.last_time[side] = now
             output_names.extend(side_names)

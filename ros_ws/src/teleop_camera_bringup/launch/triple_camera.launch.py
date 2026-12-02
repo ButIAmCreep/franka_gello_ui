@@ -54,13 +54,30 @@ def _camera_actions(context):
     driver_launch = driver_share / "launch/gemini435_le.launch.py"
     if not driver_launch.is_file():
         raise RuntimeError(
-            "Orbbec runtime was not built. Rebuild after explicit SDK EULA "
-            "acceptance with LIA_ENABLE_LICENSE_GATED_ORBBEC_RUNTIME=ON."
+            "Orbbec runtime was not found in the sourced ROS environments. "
+            "Build the teleop image/workspace after reviewing and accepting "
+            "the SDK EULA; Thor128 ARM64 should reuse the runtime from "
+            "teleop-left:arm64."
         )
     bringup_share = Path(get_package_share_directory("teleop_camera_bringup"))
     actions = []
     for name in ("cam0", "cam1", "cam2"):
         entry = cameras[name]
+        model = str(entry.get("model", "gemini435_le")).strip()
+        launch_by_model = {
+            "gemini435_le": "gemini435_le.launch.py",
+            "gemini305": "gemini305.launch.py",
+        }
+        if model not in launch_by_model:
+            raise ValueError(f"{name} has unsupported Orbbec model: {model!r}")
+        driver_launch = driver_share / "launch" / launch_by_model[model]
+        if not driver_launch.is_file():
+            raise RuntimeError(
+                f"{name} is configured as {model}, but the installed Orbbec ROS "
+                f"driver does not contain {driver_launch.name}. Install/source an "
+                "Orbbec runtime that includes the configured camera model; "
+                "Thor128 ARM64 uses the runtime in teleop-left:arm64."
+            )
         parameter_file = bringup_share / "config" / str(entry["config_file"])
         include = IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(driver_launch)),

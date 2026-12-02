@@ -912,13 +912,34 @@ class EpisodeConverter:
             action_feature is None
             or engaged_feature is None
             or state_feature is None
-            or len(action_feature.sources) != 4
-            or len(engaged_feature.sources) != 4
-            or len(state_feature.sources) != 4
+            or not action_feature.sources
+            or len(action_feature.sources) != len(engaged_feature.sources)
+            or len(action_feature.sources) != len(state_feature.sources)
         ):
             return values, times
 
-        position_dims = (7, 7, 20, 20)
+        position_dims = []
+        for action_source, state_source, engagement_source in zip(
+            action_feature.sources, state_feature.sources, engaged_feature.sources
+        ):
+            action_names = action_source.names or _generated_source_names(action_source)
+            state_names = state_source.names or _generated_source_names(state_source)
+            engagement_names = (
+                engagement_source.names or _generated_source_names(engagement_source)
+            )
+            position_dim = len(action_names)
+            if (
+                position_dim <= 0
+                or len(state_names) < position_dim
+                or len(engagement_names) != 1
+                or [_position_name(name) for name in action_names]
+                != [_position_name(name) for name in state_names[:position_dim]]
+            ):
+                # Each action source must align with the position prefix of
+                # its matching measured-state source; never guess a seed.
+                return values, times
+            position_dims.append(position_dim)
+
         for source_index, position_dim in enumerate(position_dims):
             engaged_key = (engaged_feature.column, source_index)
             action_key = (action_feature.column, source_index)
@@ -1230,12 +1251,11 @@ class LeRobotDatasetConverter:
             "action_hold_policy": {
                 "mode": "offline_latched_target",
                 "engagement_feature": "observation.engaged",
-                "source_order": [
-                    "left_arm",
-                    "right_arm",
-                    "left_hand",
-                    "right_hand",
-                ],
+                "source_order": _source_names(
+                    next((feature for feature in self.feature_specs
+                          if feature.column == "observation.engaged"),
+                         FeatureSpec("observation.engaged", "float32", []))
+                ),
                 "initial_hold_seed": "measured_position",
                 "hardware_command_path_modified": False,
             },
@@ -1487,36 +1507,13 @@ def _validate_lerobot_v2_output(
     features = info.get("features")
     if not isinstance(features, Mapping):
         raise ValueError("LeRobot output features are missing")
-    expected_shapes = {
-        "action": [54],
-        "observation.state": [108],
-        "observation.engaged": [4],
-    }
+    expected_shapes, expected_feature_names = _expected_lerobot_features(
+        str(info.get("robot_type") or "")
+    )
     for name, shape in expected_shapes.items():
         feature = features.get(name)
         if not isinstance(feature, Mapping) or feature.get("shape") != shape:
             raise ValueError(f"LeRobot feature {name} must have shape {shape}")
-    arm_names = [*DATA_LEFT_ARM_JOINT_NAMES, *DATA_RIGHT_ARM_JOINT_NAMES]
-    hand_names = [*WUJI_LEFT_JOINT_NAMES, *WUJI_RIGHT_JOINT_NAMES]
-    expected_feature_names = {
-        "action": [*arm_names, *hand_names],
-        "observation.state": [
-            *(f"{name}.position" for name in DATA_LEFT_ARM_JOINT_NAMES),
-            *(f"{name}.velocity" for name in DATA_LEFT_ARM_JOINT_NAMES),
-            *(f"{name}.position" for name in DATA_RIGHT_ARM_JOINT_NAMES),
-            *(f"{name}.velocity" for name in DATA_RIGHT_ARM_JOINT_NAMES),
-            *(f"{name}.position" for name in WUJI_LEFT_JOINT_NAMES),
-            *(f"{name}.velocity" for name in WUJI_LEFT_JOINT_NAMES),
-            *(f"{name}.position" for name in WUJI_RIGHT_JOINT_NAMES),
-            *(f"{name}.velocity" for name in WUJI_RIGHT_JOINT_NAMES),
-        ],
-        "observation.engaged": [
-            "left_arm",
-            "right_arm",
-            "left_hand",
-            "right_hand",
-        ],
-    }
     for name, expected_names in expected_feature_names.items():
         if features[name].get("names") != expected_names:
             raise ValueError(f"LeRobot feature {name} has the wrong joint order")
@@ -1599,6 +1596,49 @@ def _validate_lerobot_v2_output(
                 values, [0.0, 1.0]
             ).all():
                 raise ValueError("observation.engaged must contain only 0 or 1")
+
+
+def _expected_lerobot_features(robot_type: str) -> tuple[dict[str, list[int]], dict[str, list[str]]]:
+    if robot_type == "dual_fr3_franka_hand":
+        width = "right_franka_hand_width_m"
+        action_names = [
+            *(f"{name}.target_position" for name in DATA_LEFT_ARM_JOINT_NAMES),
+            *(f"{name}.target_position" for name in DATA_RIGHT_ARM_JOINT_NAMES),
+            f"{width}.target_position",
+        ]
+        state_names = [
+            *(f"{name}.position" for name in DATA_LEFT_ARM_JOINT_NAMES),
+            *(f"{name}.velocity" for name in DATA_LEFT_ARM_JOINT_NAMES),
+            *(f"{name}.position" for name in DATA_RIGHT_ARM_JOINT_NAMES),
+            *(f"{name}.velocity" for name in DATA_RIGHT_ARM_JOINT_NAMES),
+            f"{width}.position",
+        ]
+        engaged_names = ["left_arm", "right_arm", "right_hand"]
+        return (
+            {"action": [15], "observation.state": [29], "observation.engaged": [3]},
+            {"action": action_names, "observation.state": state_names,
+             "observation.engaged": engaged_names},
+        )
+
+    arm_names = [*DATA_LEFT_ARM_JOINT_NAMES, *DATA_RIGHT_ARM_JOINT_NAMES]
+    hand_names = [*WUJI_LEFT_JOINT_NAMES, *WUJI_RIGHT_JOINT_NAMES]
+    return (
+        {"action": [54], "observation.state": [108], "observation.engaged": [4]},
+        {
+            "action": [*arm_names, *hand_names],
+            "observation.state": [
+                *(f"{name}.position" for name in DATA_LEFT_ARM_JOINT_NAMES),
+                *(f"{name}.velocity" for name in DATA_LEFT_ARM_JOINT_NAMES),
+                *(f"{name}.position" for name in DATA_RIGHT_ARM_JOINT_NAMES),
+                *(f"{name}.velocity" for name in DATA_RIGHT_ARM_JOINT_NAMES),
+                *(f"{name}.position" for name in WUJI_LEFT_JOINT_NAMES),
+                *(f"{name}.velocity" for name in WUJI_LEFT_JOINT_NAMES),
+                *(f"{name}.position" for name in WUJI_RIGHT_JOINT_NAMES),
+                *(f"{name}.velocity" for name in WUJI_RIGHT_JOINT_NAMES),
+            ],
+            "observation.engaged": ["left_arm", "right_arm", "left_hand", "right_hand"],
+        },
+    )
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -2389,6 +2429,13 @@ def _generated_source_names(source: SourceSpec) -> list[str]:
     return names
 
 
+def _position_name(name: str) -> str:
+    for suffix in (".target_position", ".position"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def _message_to_source_value(
     type_name: str,
     message: Any,
@@ -2470,6 +2517,14 @@ def _message_to_source_value(
 
     if type_name == "std_msgs/msg/Float32MultiArray":
         return _float_list(message.data)
+
+    if type_name == "std_msgs/msg/Bool":
+        if field_name not in (None, "data"):
+            raise ValueError(f"Unsupported Bool field: {field_name}")
+        value = message.data
+        if not isinstance(value, bool):
+            raise ValueError("Bool.data must be a boolean")
+        return [float(value)]
 
     value = _message_to_plain(message)
     if isinstance(value, list):

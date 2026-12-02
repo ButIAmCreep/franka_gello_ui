@@ -1,0 +1,37 @@
+# Archive conversion policy. ROS Image carries rgb8 samples but no colorimetry
+# metadata; interpret them as full-range sRGB. This is not a camera-native
+# colorimetry claim and can be replaced when vendor metadata is confirmed.
+cameras:
+  head:
+    source_topic: /cam0/color/image_raw
+    output_topic: /devices/orbbec_head/cameras/head/color/image_h264
+    width: 640
+    height: 400
+    fps: 20
+    color_range: full
+    matrix: bt709
+    primaries: bt709
+    transfer: iec61966-2-1
+    color_source: "Archive policy: treat ROS rgb8 as full-range sRGB; native camera colorimetry is not declared by the ROS driver."
+  wrist_left:
+    source_topic: /cam1/color/image_raw
+    output_topic: /devices/orbbec_left/cameras/wrist_left/color/image_h264
+    width: 640
+    height: 480
+    fps: 30
+    color_range: full
+    matrix: bt709
+    primaries: bt709
+    transfer: iec61966-2-1
+    color_source: "Archive policy: treat ROS rgb8 as full-range sRGB; native camera colorimetry is not declared by the ROS driver."
+  wrist_right:
+    source_topic: /cam2/color/image_raw
+    output_topic: /devices/orbbec_right/cameras/wrist_right/color/image_h264
+    width: 640
+    height: 480
+    fps: 30
+    color_range: full
+    matrix: bt709
+    primaries: bt709
+    transfer: iec61966-2-1
+    color_source: "Archive policy: treat ROS rgb8 as full-range sRGB; native camera colorimetry is not declared by the ROS driver."

@@ -1,0 +1,12 @@
+# MCAP chunk compression and index/checksum policy for local dual recordings.
+# ROS 2 storage plugin options; do not enable rosbag2 outer compression.
+noChunking: false
+noChunkCRC: false
+noSummaryCRC: false
+noMessageIndex: false
+noChunkIndex: false
+noSummary: false
+noStatistics: false
+compression: Zstd
+compressionLevel: Fast
+forceCompression: true

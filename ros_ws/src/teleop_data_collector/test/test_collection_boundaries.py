@@ -91,6 +91,8 @@ def test_start_recording_script_keeps_collection_outside_control_stack():
     assert "orbbec" in script
     assert "ORBBEC_SDK_LICENSE_ACCEPTED" in script
     assert "Git repository" in script
-    assert "bags/gello" in script
-    assert "record_gello.yaml" in container
+    assert "OUTPUT_KIND=gello" in script
+    assert "/collection_data/bags/$OUTPUT_KIND" in script
+    assert "record_gello.yaml" in script
+    assert 'COLLECTION_RECORD_CONFIG' in container
     assert "convert_gello_lerobot_v2.yaml" in convert

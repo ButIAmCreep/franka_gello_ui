@@ -116,6 +116,22 @@ def main() -> None:
         help="dual GELLO identities, directions, and incremental-control limits",
     )
     parser.add_argument(
+        "--local-right-gripper-read-only",
+        action="store_true",
+        help="read right GELLO motor 8 without torque; right-arm follow also requires right.motion_verified in the selected GELLO config",
+    )
+    parser.add_argument(
+        "--local-right-gripper-telemetry",
+        action="store_true",
+        help="send right GELLO gripper samples to loopback; requires read-only mode",
+    )
+    parser.add_argument(
+        "--local-right-gripper-secret",
+        type=Path,
+        default=None,
+        help="private local secret file for signed gripper telemetry",
+    )
+    parser.add_argument(
         "--preset-config",
         default=str(REPO_ROOT / "config" / "preset_actions.yaml"),
         help="Q/W/E preset action slot configuration",
@@ -267,6 +283,14 @@ def main() -> None:
         help="Wuji Hand 2 per-joint current limit in amps",
     )
     args = parser.parse_args()
+    if args.local_right_gripper_read_only and args.arm_source != "gello":
+        parser.error("--local-right-gripper-read-only requires --arm-source gello")
+    if args.local_right_gripper_telemetry and not args.local_right_gripper_read_only:
+        parser.error("--local-right-gripper-telemetry requires --local-right-gripper-read-only")
+    if args.local_right_gripper_telemetry and args.hand_source != "none":
+        parser.error("local gripper telemetry requires --hand-source none")
+    if args.local_right_gripper_telemetry and args.local_right_gripper_secret is None:
+        parser.error("local gripper telemetry requires --local-right-gripper-secret")
     preset_actions = load_preset_actions(
         args.preset_config, args.preset_data_root
     )
@@ -354,6 +378,7 @@ def main() -> None:
     arm_source = None
     hands = None
     dataset_recorder = None
+    local_gripper_sender = None
     try:
         # Wuji SDK connection can hold the Python interpreter for multiple
         # seconds while it negotiates the network device.  Start its pipeline
@@ -367,9 +392,13 @@ def main() -> None:
             if not defer_gello_until_hands:
                 from adapters.gello import DualGelloJointInput, load_gello_config
 
+                gello_config = load_gello_config(args.gello_config)
                 arm_source = DualGelloJointInput(
-                    load_gello_config(args.gello_config),
+                    gello_config,
                     ui,
+                    read_right_gripper=args.local_right_gripper_read_only,
+                    right_motion_verified=(gello_config.right.motion_verified
+                                           if args.local_right_gripper_read_only else None),
                 )
         elif args.arm_source == "vive-trackers":
             from vive_tracker_teleop import ViveTrackerInput, load_vive_config
@@ -522,10 +551,19 @@ def main() -> None:
         if defer_gello_until_hands:
             from adapters.gello import DualGelloJointInput, load_gello_config
 
+            gello_config = load_gello_config(args.gello_config)
             arm_source = DualGelloJointInput(
-                load_gello_config(args.gello_config),
+                gello_config,
                 ui,
+                read_right_gripper=args.local_right_gripper_read_only,
+                right_motion_verified=(gello_config.right.motion_verified
+                                       if args.local_right_gripper_read_only else None),
             )
+        if args.local_right_gripper_telemetry:
+            from teleop_runtime.local_dual.input_sender import InputSender, load_secret_file
+            local_gripper_sender = InputSender(arm_source, ui, secret=load_secret_file(args.local_right_gripper_secret))
+            local_gripper_sender.start()
+            print("right GELLO gripper read-only telemetry -> 127.0.0.1:5603")
         if hand_pipeline is not None:
             telemetry_sender = None
             if args.hand_source == "wuji" and not args.disable_hand_telemetry:
@@ -597,6 +635,8 @@ def main() -> None:
                     print(f"dataset finalization FAILED: {error}", file=sys.stderr)
             if hands is not None:
                 hands.close()
+            if local_gripper_sender is not None:
+                local_gripper_sender.close()
             if arm_source is not None:
                 arm_source.close()
             if pico_session is not None:

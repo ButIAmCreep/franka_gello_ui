@@ -23,6 +23,7 @@ class GelloSideConfig:
     joint_sensitivity: tuple[float, ...]
     max_relative_delta: tuple[float, ...]
     joint_limit_margin: tuple[float, ...] = (0.0,) * 7
+    motion_verified: bool = True
 
 
 @dataclass(frozen=True)
@@ -105,8 +106,11 @@ def load_gello_config(path: str | Path) -> GelloConfig:
             "max_relative_delta",
             "joint_limit_margin",
         }
-        if not isinstance(selected, dict) or set(selected) != expected:
+        if not isinstance(selected, dict) or set(selected).difference(expected | {"motion_verified"}) or not expected.issubset(selected):
             raise ValueError(f"{side} GELLO keys must be exactly {sorted(expected)}")
+        motion_verified = selected.get("motion_verified", True)
+        if type(motion_verified) is not bool:
+            raise ValueError(f"{side}.motion_verified must be boolean")
         port = str(selected["port"])
         serial = str(selected["expected_serial"])
         if not port.startswith("/dev/serial/by-id/") or serial not in port:
@@ -130,6 +134,7 @@ def load_gello_config(path: str | Path) -> GelloConfig:
                 selected["joint_limit_margin"],
                 f"{side}.joint_limit_margin",
             ),
+            motion_verified=motion_verified,
         )
 
     joint_ids = tuple(int(value) for value in raw["joint_ids"])
@@ -157,7 +162,10 @@ def load_gello_config(path: str | Path) -> GelloConfig:
 
 
 class DynamixelJointReader:
-    """Read GELLO motors 1-7 directly; motor 8 is never opened.
+    """Read configured GELLO motors through one serial-port owner.
+
+    Existing callers use IDs 1-7; ID 8 is requested only by the explicit
+    right-gripper input option.
 
     The upstream driver tries to kill a process using the serial port, change
     device permissions with sudo, and fall back to a fake device. All three
@@ -189,6 +197,20 @@ class DynamixelJointReader:
                 self._read_started_at = time.monotonic()
                 self._last_successful_read_at: float | None = None
                 super().__init__(*args, **kwargs)
+
+            def set_torque_mode(self, enable: bool) -> None:
+                # The gripper sensor is read-only. Preserve the existing
+                # initialization for arm motors while never writing ID 8.
+                if 8 not in self._ids:
+                    return super().set_torque_mode(enable)
+                if enable:
+                    raise RuntimeError("torque cannot be enabled with a read-only gripper sensor")
+                original_ids = self._ids
+                try:
+                    self._ids = [motor for motor in original_ids if motor != 8]
+                    return super().set_torque_mode(False)
+                finally:
+                    self._ids = original_ids
 
             def _start_reading_thread(self) -> None:
                 owner = self
@@ -284,8 +306,12 @@ class _SideReader:
         max_joint_jump: float,
         stale_timeout: float,
         reader_factory: Callable[..., object],
+        read_gripper: bool = False,
     ) -> None:
         self.side = side
+        self._read_gripper = read_gripper
+        self._latest_gripper_ticks: int | None = None
+        self._latest_gripper_at: float | None = None
         self._signs = signs
         self._max_joint_jump = max_joint_jump
         self._stale_timeout = stale_timeout
@@ -295,7 +321,8 @@ class _SideReader:
         self._latest_at: float | None = None
         self._error: str | None = None
         self._samples = 0
-        self._reader = reader_factory(config.port, baudrate, joint_ids)
+        selected_ids = (*joint_ids, 8) if read_gripper else joint_ids
+        self._reader = reader_factory(config.port, baudrate, selected_ids)
         self._thread = threading.Thread(
             target=self._run, name=f"Gello-{side}", daemon=True
         )
@@ -313,8 +340,11 @@ class _SideReader:
                     if health_error is not None:
                         raise RuntimeError(health_error)
                 raw = np.asarray(self._reader.read(), dtype=float)
-                if raw.shape != (7,) or not np.all(np.isfinite(raw)):
-                    raise ValueError("reader did not return seven finite joints")
+                expected_count = 8 if self._read_gripper else 7
+                if raw.shape != (expected_count,) or not np.all(np.isfinite(raw)):
+                    raise ValueError(f"reader did not return {expected_count} finite joints")
+                gripper_ticks = int(round(raw[7] * 2048.0 / np.pi)) if self._read_gripper else None
+                raw = raw[:7]
                 if previous_raw is None:
                     continuous = raw
                 else:
@@ -359,6 +389,8 @@ class _SideReader:
                 with self._lock:
                     self._latest = continuous * self._signs
                     self._latest_at = now
+                    self._latest_gripper_ticks = gripper_ticks
+                    self._latest_gripper_at = now if gripper_ticks is not None else None
                     self._error = None
                     self._samples += 1
                 time.sleep(0.001)
@@ -375,6 +407,11 @@ class _SideReader:
                 self._error,
                 self._samples,
             )
+
+    def gripper_snapshot(self) -> tuple[int | None, float | None, str | None]:
+        """Return raw motor-8 ticks and monotonic receive time; no command output."""
+        with self._lock:
+            return self._latest_gripper_ticks, self._latest_gripper_at, self._error
 
     @property
     def terminal_error(self) -> str | None:
@@ -397,8 +434,13 @@ class DualGelloJointInput:
         config: GelloConfig,
         operator,
         reader_factory: Callable[..., object] = DynamixelJointReader,
+        *,
+        read_right_gripper: bool = False,
+        right_motion_verified: bool | None = None,
     ) -> None:
         self.config = config
+        self._read_right_gripper = read_right_gripper
+        self._right_motion_verified = right_motion_verified
         self.operator = operator
         self.max_relative_delta = {
             side: np.asarray(
@@ -435,6 +477,7 @@ class DualGelloJointInput:
                     max_joint_jump=config.max_joint_jump,
                     stale_timeout=config.stale_timeout,
                     reader_factory=reader_factory,
+                    read_gripper=read_right_gripper and side == "right",
                 )
         except BaseException:
             for reader in self._readers.values():
@@ -511,7 +554,10 @@ class DualGelloJointInput:
                 and updated_at is not None
                 and now - updated_at <= self.config.stale_timeout
             )
-            activations[side] = bool(requested.get(side, False) and fresh)
+            verified = side != "right" or self._right_motion_verified is not False
+            activations[side] = bool(requested.get(side, False) and fresh and verified)
+            if not verified and requested.get(side, False):
+                self.operator.deny(side, "right GELLO direction and zero are not verified")
             positions[side] = values
             acquiring = requested.get(side, False) or held.get(side, False)
             if acquiring and not fresh and not self._denied[side]:
@@ -523,6 +569,15 @@ class DualGelloJointInput:
             elif fresh:
                 self._denied[side] = False
         return JointTeleopSample(positions, activations, now)
+
+    def right_gripper_snapshot(self) -> tuple[int | None, float | None, str | None]:
+        """Read the cached right GELLO gripper input; never actuates a gripper."""
+        if not self._read_right_gripper:
+            return None, None, "right gripper input is not enabled"
+        ticks, at, error = self._readers["right"].gripper_snapshot()
+        if error is not None or at is None or time.monotonic() - at > self.config.stale_timeout:
+            return None, at, error or "right gripper input is stale"
+        return ticks, at, None
 
     def status_summary(self) -> str:
         now = time.monotonic()
@@ -551,6 +606,14 @@ class DualGelloJointInput:
                 "age": None if updated_at is None else now - updated_at,
                 "error": error,
                 "samples": samples,
+            }
+        if self._read_right_gripper:
+            ticks, at, error = self.right_gripper_snapshot()
+            result["right_gripper"] = {
+                "raw_ticks": ticks,
+                "age": None if at is None else now - at,
+                "error": error,
+                "verified_for_motion": False,
             }
         return result
 

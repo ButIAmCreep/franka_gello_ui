@@ -13,15 +13,35 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 import rclpy
 from rclpy.node import Node
 
 from .config import load_collector_config
 from .collector_contract import TopicContract, recording_outcome, topic_preflight_failures
 from .bag_validation import inspect_bag
+from .archive_compliance import inspect_archive_structure
+from .channel_stats import write_channel_stats
+from .archive_manifest import verify_manifest, write_incomplete_manifest, write_manifest
+from .archive_mcap_files import normalize_mcap_names, retime_mcap_publish_times
+from .archive_metadata import (
+    prepare_shared_assets,
+    update_shared_observations,
+    write_episode_metadata,
+)
 from .collector_control import CollectorController, CollectorControlServer
 from .keyboard import KeyboardInterface
 
+
+def _normalize_single_mcap_name(bag_dir: Path) -> str:
+    """Normalize one or more MCAP shards to the native archive names."""
+    return normalize_mcap_names(bag_dir)
+
+
+def _retime_single_mcap_publish_times(bag_dir: Path, executable: Path) -> str:
+    """Set publish_time from source stamps in every recorded MCAP shard."""
+    return retime_mcap_publish_times(bag_dir, executable)
 
 class RosbagDataCollectorNode(Node):
     def __init__(self):
@@ -69,16 +89,25 @@ class RosbagDataCollectorNode(Node):
         available = dict(self.get_topic_names_and_types())
         configured = tuple(
             TopicContract(topic.name, topic.topic, topic.type_name, topic.required)
-            for topic in self.config.topics
+            for topic in (*self.config.topics, *self.config.static_topics)
         )
         return topic_preflight_failures(configured, available)
 
     def postflight(
         self, bag_dir: Path
     ) -> tuple[tuple[str, ...], dict[str, Any]]:
+        profile_path = os.environ.get('COLLECTION_ARCHIVE_VIDEO_PROFILE', '')
+        archive_video_profiles = None
+        if profile_path:
+            archive_video_profiles = (
+                yaml.safe_load(Path(profile_path).read_text(encoding='utf-8')) or {}
+            ).get('cameras')
         return inspect_bag(
             bag_dir,
             self.config.topics,
+            supplemental_topics=self.config.static_topics,
+            require_archive_video=bool(os.environ.get('COLLECTION_ARCHIVE_VIDEO_PROFILE')),
+            archive_video_profiles=archive_video_profiles,
             trim_start_sec=self.config.trim_start_sec,
             trim_end_sec=self.config.trim_end_sec,
         )
@@ -116,6 +145,38 @@ class RosbagEpisodeRecorder:
         self._validation_report: dict[str, Any] = {}
         self._milestones: list[dict[str, Any]] = []
         self._source_recording_id: str | None = None
+        self._archive_video_requested = False
+        self._shared_asset_refs: dict[str, dict[str, str]] = {}
+        if self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1':
+            self._output_dir.mkdir(parents=True, exist_ok=True)
+            repo_root = Path(os.environ.get(
+                'LOCAL_DUAL_REPO_ROOT', '/workspace/franka_upper_body_teleop'
+            ))
+            camera_config = Path(os.environ.get(
+                'COLLECTION_CAMERA_CONFIG', '/collection_camera_config.yaml'
+            ))
+            record_config = Path(os.environ.get(
+                'COLLECTION_RECORD_CONFIG',
+                str(repo_root / 'data_collection/config/record_local_dual_franka_hand.yaml'),
+            ))
+            video_profile = Path(os.environ.get('COLLECTION_ARCHIVE_VIDEO_PROFILE', ''))
+            data_root = Path(os.environ.get('LOCAL_DUAL_DATA_ROOT', '/collection_data'))
+            camera_config_dir = Path(os.environ.get(
+                'COLLECTION_CAMERA_CONFIG_DIR',
+                str(repo_root / 'ros_ws/src/teleop_camera_bringup/config'),
+            ))
+            self._shared_asset_refs = prepare_shared_assets(
+                repo_root, self._output_dir, camera_config, record_config,
+                video_profile, data_root, camera_config_dir,
+            )
+
+    def _archive_video_call(self, operation: str) -> str:
+        command = [sys.executable, '-m', 'teleop_data_collector.archive_video_call', operation]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=25, check=False)
+        if result.returncode:
+            raise RuntimeError((result.stderr or result.stdout or 'archive video lifecycle failed').strip())
+        self._node.get_logger().info(result.stdout.strip())
+        return result.stdout.strip()
 
     @property
     def active(self) -> bool:
@@ -216,6 +277,16 @@ class RosbagEpisodeRecorder:
             )
             raise
         self._current_bag_dir = bag_dir
+        if os.environ.get('COLLECTION_ARCHIVE_VIDEO_PROFILE'):
+            self._archive_video_requested = True
+            try:
+                # Wait until the bag subscribes, then start a fresh GOP.
+                self._archive_video_call('start')
+            except Exception:
+                try:
+                    self.stop(interrupted=True)
+                finally:
+                    raise
         return bag_dir
 
     def stop(self, *, interrupted: bool = False) -> Path | None:
@@ -223,6 +294,19 @@ class RosbagEpisodeRecorder:
         bag_dir = self._current_bag_dir
         if process is None:
             return bag_dir
+
+        video_failure = None
+        video_source_metadata = {}
+        if self._archive_video_requested:
+            self._archive_video_requested = False
+            try:
+                # Flush packets while the MCAP subscriber is still alive.
+                response = json.loads(self._archive_video_call('stop'))
+                video_source_metadata = response.get('sources') or {}
+                if set(video_source_metadata) != {'head', 'wrist_left', 'wrist_right'}:
+                    raise ValueError('video node returned incomplete camera source metadata')
+            except Exception as exc:
+                video_failure = f'archive video finalization failed: {exc}'
 
         if process.poll() is not None:
             self._node.get_logger().warn(
@@ -260,17 +344,69 @@ class RosbagEpisodeRecorder:
         self._remove_generated_qos_file()
         failures = ()
         validation_report: dict[str, Any] = {}
+        is_local_dual_archive = (
+            self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1'
+        )
+        if bag_dir is not None and is_local_dual_archive:
+            repo_root = Path(os.environ.get(
+                'LOCAL_DUAL_REPO_ROOT', '/workspace/franka_upper_body_teleop'
+            ))
+            retimer = Path(os.environ.get(
+                'LOCAL_DUAL_MCAP_RETIME_BINARY',
+                str(repo_root / 'ops/diagnostics/local_dual/build/mcap_retime'),
+            ))
+            try:
+                retime_result = _retime_single_mcap_publish_times(bag_dir, retimer)
+                self._node.get_logger().info(
+                    f"Normalized MCAP publish_time from source timestamps: {retime_result}"
+                )
+            except Exception as error:
+                failures = tuple(failures) + (f'MCAP publish-time normalization failed: {error}',)
+            try:
+                _normalize_single_mcap_name(bag_dir)
+            except Exception as error:
+                failures = tuple(failures) + (f'MCAP archive naming failed: {error}',)
         if self._postflight is not None and int(process.returncode or 0) == 0:
             validation_started = time.monotonic()
             self._node.get_logger().info(f"Validating recorded messages: {bag_dir}")
             try:
-                failures, validation_report = self._postflight(bag_dir)
+                postflight_failures, validation_report = self._postflight(bag_dir)
+                failures = tuple(failures) + tuple(postflight_failures)
             except Exception as error:  # a validator failure cannot finalize
-                failures = (f"post-recording validation failed: {error}",)
+                failures = tuple(failures) + (f"post-recording validation failed: {error}",)
             self._node.get_logger().info(
                 f"Validation finished in {time.monotonic() - validation_started:.2f}s."
             )
+        if bag_dir is not None and is_local_dual_archive:
+            try:
+                if validation_report:
+                    observed_refs = update_shared_observations(
+                        self._output_dir,
+                        Path(os.environ.get('LOCAL_DUAL_REPO_ROOT', '/workspace/franka_upper_body_teleop')),
+                        validation_report,
+                        video_source_metadata,
+                    )
+                    self._shared_asset_refs.update(observed_refs)
+                write_episode_metadata(
+                    bag_dir,
+                    repo_root=Path(os.environ.get(
+                        'LOCAL_DUAL_REPO_ROOT', '/workspace/franka_upper_body_teleop'
+                    )),
+                    recording_id=self._source_recording_id or uuid.uuid4().hex,
+                    session_id=os.environ.get('LOCAL_DUAL_SESSION_ID', ''),
+                    assets=self._shared_asset_refs,
+                    interrupted=interrupted,
+                )
+            except Exception as error:
+                failures = tuple(failures) + (f'archive metadata generation failed: {error}',)
         self._validation_report = validation_report
+        if video_failure:
+            failures = tuple(failures) + (video_failure,)
+        if self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1' and validation_report:
+            try:
+                write_channel_stats(bag_dir, validation_report, tuple(failures))
+            except Exception as error:  # statistics failure must never finalize the episode
+                failures = tuple(failures) + (f'channel statistics could not be written: {error}',)
         outcome = recording_outcome(
             exit_code=int(process.returncode or 0),
             stream_failures=failures,
@@ -301,6 +437,42 @@ class RosbagEpisodeRecorder:
             failures=list(outcome.failures),
             validation_report=validation_report,
         )
+        if self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1':
+            try:
+                self._node.get_logger().info('Calculating SHA-256 for recorded files; please wait...')
+                # Create sidecars before the structural audit is written, then
+                # refresh their hashes after the audit updates collection_state.
+                write_incomplete_manifest(bag_dir)
+                self._write_state(
+                    bag_dir, state=outcome.state, finalized=outcome.finalized,
+                    failures=list(outcome.failures), validation_report=validation_report,
+                )
+                state = json.loads((bag_dir / 'collection_state.json').read_text(encoding='utf-8'))
+                compliance = state.get('native_archive_compliance') or {}
+                manifest_status = (
+                    'complete'
+                    if outcome.finalized and compliance.get('status') == 'complete'
+                    else 'incomplete'
+                )
+                write_manifest(
+                    bag_dir,
+                    status=manifest_status,
+                    reason='native archive compliance audit is ' + str(compliance.get('status', 'unavailable')),
+                )
+                inventory = verify_manifest(bag_dir)
+                self._node.get_logger().info(
+                    f"Archive inventory verified: {inventory['verified_files']} files; "
+                    f"manifest status={manifest_status}."
+                )
+            except Exception as error:
+                # A stale checksum must never describe a subsequently changed state.
+                for name in ('manifest.json', 'checksums.sha256'):
+                    (bag_dir / name).unlink(missing_ok=True)
+                failures = tuple(outcome.failures) + (f'archive inventory failed: {error}',)
+                outcome = recording_outcome(exit_code=0, stream_failures=failures, interrupted=interrupted)
+                self._write_state(bag_dir, state=outcome.state, finalized=False,
+                                  failures=list(outcome.failures), validation_report=validation_report)
+                self._node.get_logger().error(f'[validation FAILED] {failures[-1]}')
         if outcome.finalized:
             self._node.get_logger().info(
                 _terminal_success(f"Bag saved to {bag_dir}.")
@@ -312,6 +484,9 @@ class RosbagEpisodeRecorder:
             self.stop()
         bag_dir = self._current_bag_dir or self._last_bag_dir
         if bag_dir is not None:
+            if self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1':
+                for name in ('manifest.json', 'checksums.sha256'):
+                    (bag_dir / name).unlink(missing_ok=True)
             outcome = recording_outcome(exit_code=0, discarded=True)
             self._write_state(
                 bag_dir,
@@ -320,6 +495,8 @@ class RosbagEpisodeRecorder:
                 failures=list(outcome.failures),
                 validation_report=self._validation_report,
             )
+            if self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1':
+                write_incomplete_manifest(bag_dir)
         return bag_dir
 
     def _write_state(
@@ -332,6 +509,8 @@ class RosbagEpisodeRecorder:
         validation_report: dict[str, Any] | None = None,
     ) -> None:
         report = validation_report or {}
+        node_config = getattr(self._node, "config", None)
+        static_topics = getattr(node_config, "static_topics", ())
         payload = {
             **self._provenance,
             "source_bag": str(bag_dir.resolve()),
@@ -342,11 +521,29 @@ class RosbagEpisodeRecorder:
             "finalized": finalized,
             "failures": failures,
             "validation_report": report,
+            "source_static_topic_contract": {
+                topic.name: {
+                    "topic": topic.topic,
+                    "type": topic.type_name,
+                    "required": topic.required,
+                    "min_frequency_hz": topic.min_frequency_hz,
+                    "max_gap_ms": topic.max_gap_ms,
+                }
+                for topic in static_topics
+            },
             "validation_policy": "source_header_continuity_trimmed_boundary_v3",
             "boundary_warnings": list(report.get("boundary_warnings") or []),
             "transport_warnings": list(report.get("transport_warnings") or []),
             "updated_at_ns": time.time_ns(),
         }
+        if self._provenance.get('control_config_id') == 'local-dual-franka-hand-v1':
+            # Collection validity and native archive-format compliance are
+            # distinct: never claim full archive compliance without evidence.
+            payload['native_archive_compliance'] = inspect_archive_structure(
+                bag_dir,
+                validation_report=report,
+                validation_failures=tuple(failures),
+            )
         sidecar = self._state_path or self._output_dir / f".{bag_dir.name}.collection_state.json"
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         temporary_sidecar = sidecar.with_name(sidecar.name + ".tmp")
@@ -447,6 +644,12 @@ def main(args=None):
         else:
             node.get_logger().info("Shutting down.")
     finally:
+        # SIGTERM asks rclpy to stop without necessarily raising
+        # KeyboardInterrupt. Always close a live bag before destroying ROS.
+        try:
+            controller.stop_if_present(interrupted=True)
+        except Exception as error:
+            node.get_logger().error(f'Failed to finalize interrupted recording: {error}')
         control_server.shutdown()
         control_server.server_close()
         node.destroy_node()
@@ -629,9 +832,14 @@ def _topic_qos_overrides_yaml(
     for topic in topics:
         clean_topic = _clean_option(topic, "topics")
         lines.append(f"{clean_topic}:")
-        for key in sorted(qos):
+        # /tf_static publishers use transient-local durability: a volatile
+        # subscription misses transforms published before recording begins.
+        topic_qos = dict(qos)
+        if clean_topic in ("/tf_static", "/devices/fr3_dual/state/diagnostics"):
+            topic_qos["durability"] = "transient_local"
+        for key in sorted(topic_qos):
             clean_key = _clean_qos_key(key)
-            lines.append(f"  {clean_key}: {_format_yaml_scalar(qos[key])}")
+            lines.append(f"  {clean_key}: {_format_yaml_scalar(topic_qos[key])}")
     lines.append("")
     return "\n".join(lines)
 

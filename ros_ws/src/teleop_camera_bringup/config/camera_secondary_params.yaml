@@ -27,7 +27,8 @@ enable_color: true
 color_width: 640
 color_height: 480
 color_fps: 30
-color_format: "ANY"
+# The local wrist-camera logs report 640x480@30 MJPG; pin the observed format.
+color_format: "MJPG"
 enable_color_auto_exposure: true
 color_exposure: 30 # 3ms
 color_gain: 16 # -1 default

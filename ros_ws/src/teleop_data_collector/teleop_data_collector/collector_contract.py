@@ -13,6 +13,16 @@ from teleop_core.contract import (
 
 
 SUPPORTED_TELEOPERATORS = DATA_TELEOPERATORS
+LOCAL_DUAL_FRANKA_HAND_CONTROL_ID = "local-dual-franka-hand-v1"
+ARCHIVE_ARM_STATUS_TOPIC = "/devices/fr3_dual/state/diagnostics"
+LEFT_ARM_ACTION_TOPIC = "/devices/fr3_left/action/command"
+RIGHT_ARM_ACTION_TOPIC = "/devices/fr3_right/action/command"
+FRANKA_HAND_ACTION_TOPIC = "/devices/franka_hand_right/action/command"
+FRANKA_HAND_STATE_TOPIC = "/devices/franka_hand_right/state/gripper/width"
+FRANKA_HAND_ENGAGED_TOPIC = "/devices/franka_hand_right/state/gripper/engaged"
+FRANKA_HAND_EVENT_TOPIC = "/recording/events"
+FRANKA_HAND_ACCEPTED_EVENT_TOPIC = FRANKA_HAND_EVENT_TOPIC
+FRANKA_HAND_RESULT_EVENT_TOPIC = FRANKA_HAND_EVENT_TOPIC
 
 
 @dataclass(frozen=True)
@@ -79,11 +89,29 @@ def validate_recording_contract(config: Mapping[str, Any]) -> None:
 
     topics = topic_contracts(config.get("topics"))
     required_topics = {topic.topic for topic in topics if topic.required}
-    if VALIDATED_COMMAND_TOPIC not in required_topics:
-        raise ValueError(
-            "recording contract is missing the safety-gateway output"
-        )
-    for status_topic in (COMMAND_STATUS_TOPIC, WUJI_TELEMETRY_STATUS_TOPIC):
+    is_local_dual = _text(config, "control_config_id") == LOCAL_DUAL_FRANKA_HAND_CONTROL_ID
+    status_topics = [ARCHIVE_ARM_STATUS_TOPIC if is_local_dual else COMMAND_STATUS_TOPIC]
+    if is_local_dual:
+        required_local_dual_topics = {
+            LEFT_ARM_ACTION_TOPIC,
+            RIGHT_ARM_ACTION_TOPIC,
+            FRANKA_HAND_ACTION_TOPIC,
+            FRANKA_HAND_STATE_TOPIC,
+            FRANKA_HAND_ENGAGED_TOPIC,
+                }
+        missing_topics = required_local_dual_topics.difference(required_topics)
+        if missing_topics:
+            raise ValueError(
+                "local dual recording is missing required canonical topics: "
+                + ", ".join(sorted(missing_topics))
+            )
+    else:
+        if VALIDATED_COMMAND_TOPIC not in required_topics:
+            raise ValueError(
+                "recording contract is missing the safety-gateway output"
+            )
+        status_topics.append(WUJI_TELEMETRY_STATUS_TOPIC)
+    for status_topic in status_topics:
         if status_topic not in required_topics:
             raise ValueError(
                 f"recording contract is missing HOLD status topic {status_topic}"

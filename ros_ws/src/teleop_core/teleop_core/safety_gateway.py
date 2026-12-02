@@ -39,10 +39,14 @@ class SafetyGateway(Node):
         self.arbiter = SourceArbiter(
             allowed_sources, command_timeout
         )
+        acceleration = float(self.declare_parameter("max_joint_acceleration", 0.0).value)
+        if not np.isfinite(acceleration) or acceleration < 0:
+            raise ValueError("max_joint_acceleration must be finite and nonnegative")
         self.gate = CommandSafetyGate(
             max_joint_speed=float(self._required_parameter("max_joint_speed")),
             max_initial_delta=float(self._required_parameter("max_initial_delta")),
             nominal_dt=float(self._required_parameter("nominal_dt")),
+            max_joint_acceleration=acceleration if acceleration != 0 else None,
             contact_torque_thresholds=self._required_parameter(
                 "contact_torque_thresholds"
             ),

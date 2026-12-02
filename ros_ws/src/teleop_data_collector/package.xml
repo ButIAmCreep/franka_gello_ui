@@ -8,6 +8,7 @@
   <buildtool_depend>ament_python</buildtool_depend>
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>teleop_core</depend>
   <depend>teleop_interfaces</depend>
   <exec_depend>ros2bag</exec_depend>

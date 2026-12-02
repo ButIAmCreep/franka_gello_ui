@@ -10,13 +10,17 @@ from teleop_core.contract import (
 )
 from teleop_data_collector.rosbag_to_lerobot import (
     EpisodeConverter,
+    FeatureSpec,
     SamplingSpec,
+    SourceSpec,
     _depth_image_specs_from_config,
+    _expected_lerobot_features,
     _feature_specs_from_config,
     _load_conversion_config,
     _message_to_source_value,
     _mode_conversion_config,
     _source_names,
+    _static_specs_from_config,
     _trim_source_window,
     _episode_segments,
     _video_specs_from_config,
@@ -25,6 +29,7 @@ from teleop_data_collector.rosbag_to_lerobot import (
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 CONVERSION_CONFIG = REPO_ROOT / "data_collection/config/convert_gello_lerobot_v2.yaml"
+LOCAL_DUAL_CONFIG = REPO_ROOT / "data_collection/config/convert_local_dual_franka_hand.yaml"
 
 
 def test_milestone_selection_preserves_legacy_bags_and_supports_multiple_prefixes():
@@ -192,6 +197,103 @@ def test_status_messages_become_side_ordered_engagement_values():
         hand_status,
         "engaged.right",
     ) is None
+
+
+def test_franka_hand_bridge_bool_maps_to_numeric_engagement():
+    assert _message_to_source_value(
+        "std_msgs/msg/Bool",
+        SimpleNamespace(data=True),
+        "data",
+    ) == [1.0]
+    assert _message_to_source_value(
+        "std_msgs/msg/Bool",
+        SimpleNamespace(data=False),
+        "data",
+    ) == [0.0]
+
+
+def test_local_dual_franka_hand_profile_has_real_state_action_and_three_cameras():
+    config = _load_conversion_config(LOCAL_DUAL_CONFIG)
+    features = {
+        spec.column: spec for spec in _feature_specs_from_config(config)
+    }
+    assert len(_source_names(features["action"])) == 15
+    assert len(_source_names(features["observation.state"])) == 29
+    assert _source_names(features["observation.engaged"]) == [
+        "left_arm", "right_arm", "right_hand"
+    ]
+    assert _source_names(features["action"])[-1] == "right_franka_hand_width_m.target_position"
+    videos = {spec.column: spec for spec in _video_specs_from_config(config)}
+    assert set(videos) == {
+        "observation.images.cam0",
+        "observation.images.cam1",
+        "observation.images.cam2",
+    }
+    assert videos["observation.images.cam0"].fps == 20
+    assert videos["observation.images.cam1"].fps == 30
+    assert videos["observation.images.cam2"].fps == 30
+    depth = _depth_image_specs_from_config(config)
+    assert len(depth) == 1 and depth[0].topic == "/cam0/depth/image_raw"
+    assert {item.topic for item in _static_specs_from_config(config)} == {
+        "/cam0/color/camera_info",
+        "/cam0/depth/camera_info",
+        "/cam1/color/camera_info",
+        "/cam2/color/camera_info",
+    }
+
+
+def test_local_dual_hand_output_contract_checks_the_new_feature_dimensions():
+    shapes, names = _expected_lerobot_features("dual_fr3_franka_hand")
+    assert shapes == {
+        "action": [15],
+        "observation.state": [29],
+        "observation.engaged": [3],
+    }
+    assert names["observation.engaged"] == ["left_arm", "right_arm", "right_hand"]
+    assert names["action"][-1] == "right_franka_hand_width_m.target_position"
+
+
+def test_three_source_hold_policy_seeds_each_action_from_its_real_state():
+    left = [f"left_fr3_joint{index}" for index in range(1, 8)]
+    right = [f"right_fr3_joint{index}" for index in range(1, 8)]
+    width = "right_franka_hand_width_m"
+    features = [
+        FeatureSpec("action", "float32", [
+            SourceSpec("/validated", names=left),
+            SourceSpec("/validated", names=right),
+            SourceSpec("/hand_action", names=[width + ".target_position"]),
+        ]),
+        FeatureSpec("observation.state", "float32", [
+            SourceSpec("/left_state", names=[*(name + ".position" for name in left), *(name + ".velocity" for name in left)]),
+            SourceSpec("/right_state", names=[*(name + ".position" for name in right), *(name + ".velocity" for name in right)]),
+            SourceSpec("/hand_state", names=[width + ".position"]),
+        ]),
+        FeatureSpec("observation.engaged", "float32", [
+            SourceSpec("/status", names=["left_arm"]),
+            SourceSpec("/status", names=["right_arm"]),
+            SourceSpec("/hand_engaged", names=["right_hand"]),
+        ]),
+    ]
+    converter = EpisodeConverter(
+        bag_path=Path("bag"), output_dir=Path("output"), episode_index=0,
+        global_start_index=0, storage_id=None, feature_specs=features,
+        video_specs=[], depth_image_specs=[], pointcloud_specs=[],
+        static_topic_specs=[], sampling=SamplingSpec("fixed_hz", frequency_hz=30),
+        fps=30, task_index=0, chunk_size=1000, compression=None,
+    )
+    values = {
+        ("observation.engaged", 0): [0.0],
+        ("observation.engaged", 1): [0.0],
+        ("observation.engaged", 2): [0.0],
+        ("observation.state", 0): [*map(float, range(10, 17)), *([0.0] * 7)],
+        ("observation.state", 1): [*map(float, range(20, 27)), *([0.0] * 7)],
+        ("observation.state", 2): [0.035],
+    }
+    times = {key: 100 for key in values}
+    held, _ = converter._apply_hold_policy(100, values, times)
+    assert held[("action", 0)] == list(map(float, range(10, 17)))
+    assert held[("action", 1)] == list(map(float, range(20, 27)))
+    assert held[("action", 2)] == [0.035]
 
 
 def test_disengaged_sources_hold_last_action_or_seed_from_measured_state():

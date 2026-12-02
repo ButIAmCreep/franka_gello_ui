@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -290,6 +291,9 @@ class OperatorWindow(QMainWindow):
         self.arm_engage_buttons: dict[str, QPushButton] = {}
         self.arm_hold_buttons: dict[str, QPushButton] = {}
         self.hand_engage_buttons: dict[str, QPushButton] = {}
+        self.local_right_franka_hand = (
+            os.environ.get("LOCAL_DUAL_RIGHT_FRANKA_HAND") == "1"
+        )
         self.capture_home_buttons: dict[str, QPushButton] = {}
         # Compatibility alias used by existing integrations and tests.
         self.engage_buttons = self.arm_engage_buttons
@@ -326,39 +330,44 @@ class OperatorWindow(QMainWindow):
             self.arm_hold_buttons[side] = arm_hold
             grid.addWidget(arm_hold, 1, 0)
 
-            hand_engage = QPushButton("Start hand")
-            hand_engage.setCheckable(True)
-            hand_engage.setFocusPolicy(Qt.NoFocus)
-            hand_engage.setMinimumHeight(56)
-            hand_engage.setToolTip(
-                "Click to toggle MANUS hand following"
-            )
-            hand_engage.clicked.connect(
-                lambda checked, side=side: self._send(
-                    "engage_hand" if checked else "disengage_hand",
-                    {"side": side},
+            if not self.local_right_franka_hand or side == "right":
+                hand_engage = QPushButton("Start hand")
+                hand_engage.setCheckable(True)
+                hand_engage.setFocusPolicy(Qt.NoFocus)
+                hand_engage.setMinimumHeight(56)
+                if side == "right" and self.local_right_franka_hand:
+                    hand_engage.setText("Start Franka Hand")
+                    hand_engage.setToolTip(
+                        "Enable right GELLO motor 8 input for the right Franka Hand"
+                    )
+                else:
+                    hand_engage.setToolTip("Click to toggle hand following")
+                hand_engage.clicked.connect(
+                    lambda checked, side=side: self._send(
+                        "engage_hand" if checked else "disengage_hand",
+                        {"side": side},
+                    )
                 )
-            )
-            self.hand_engage_buttons[side] = hand_engage
-            grid.addWidget(hand_engage, 2, 0)
+                self.hand_engage_buttons[side] = hand_engage
+                grid.addWidget(hand_engage, 2, 0)
 
-            capture_home = QPushButton("Record arm + hand as Home")
-            capture_home.setFocusPolicy(Qt.NoFocus)
-            capture_home.setToolTip(
-                "Save this arm and its Wuji Hand 2 measured joints as task Home. "
-                "This does not move the robot."
-            )
-            capture_home.clicked.connect(
-                lambda _checked=False, side=side: self._confirm_capture_home(side)
-            )
-            self.capture_home_buttons[side] = capture_home
-            self.action_buttons = getattr(self, "action_buttons", [])
-            self.action_buttons.append(capture_home)
-            grid.addWidget(capture_home, 3, 0)
+            if not self.local_right_franka_hand:
+                capture_home = QPushButton("Record arm + hand as Home")
+                capture_home.setFocusPolicy(Qt.NoFocus)
+                capture_home.setToolTip(
+                    "Save this arm and its Wuji Hand 2 measured joints as task Home. "
+                    "This does not move the robot."
+                )
+                capture_home.clicked.connect(
+                    lambda _checked=False, side=side: self._confirm_capture_home(side)
+                )
+                self.capture_home_buttons[side] = capture_home
+                self.action_buttons = getattr(self, "action_buttons", [])
+                self.action_buttons.append(capture_home)
+                grid.addWidget(capture_home, 3, 0)
 
-            grid.addWidget(
-                self._button("Open hand", "open_hand", {"side": side}), 4, 0
-            )
+                open_hand = self._button("Open hand", "open_hand", {"side": side})
+                grid.addWidget(open_hand, 4, 0)
             sides_row.addWidget(box)
         layout.addLayout(sides_row)
 
@@ -369,30 +378,36 @@ class OperatorWindow(QMainWindow):
             "background-color: #a83232; color: white; font-weight: bold;"
         )
         actions.addWidget(disengage_all, stretch=2)
-        actions.addWidget(
-            self._button("Open both hands", "open_hand", {"side": "both"})
-        )
-        self.task_selector = QComboBox()
-        for task, label in OPERATOR_TASKS.items():
-            self.task_selector.addItem(label, task)
-        saved_task = str(self.settings.value("operator_task", DEFAULT_OPERATOR_TASK))
-        selected_index = self.task_selector.findData(saved_task)
-        self.task_selector.setCurrentIndex(max(0, selected_index))
-        self.task_selector.currentIndexChanged.connect(
-            lambda: self.settings.setValue("operator_task", self._selected_task())
-        )
-        self.task_selector.setToolTip("Select which task Home pose and trajectory to use")
-        actions.addWidget(self.task_selector)
-        home_both = QPushButton("Home both arms")
-        home_both.setFocusPolicy(Qt.NoFocus)
-        home_both.clicked.connect(
-            lambda: self._send(
-                "home_arm", {"side": "both", "task": self._selected_task()}
+        if not self.local_right_franka_hand:
+            open_both_hands = self._button(
+                "Open both hands", "open_hand", {"side": "both"}
             )
-        )
-        self.action_buttons.append(home_both)
-        home_both.setToolTip("Homes both arms and disengages followers")
-        actions.addWidget(home_both)
+            actions.addWidget(open_both_hands)
+        self.task_selector = None
+        if self.local_right_franka_hand:
+            actions.addWidget(QLabel("采集任务：挖冰淇淋"))
+        else:
+            self.task_selector = QComboBox()
+            for task, label in OPERATOR_TASKS.items():
+                self.task_selector.addItem(label, task)
+            saved_task = str(self.settings.value("operator_task", DEFAULT_OPERATOR_TASK))
+            selected_index = self.task_selector.findData(saved_task)
+            self.task_selector.setCurrentIndex(max(0, selected_index))
+            self.task_selector.currentIndexChanged.connect(
+                lambda: self.settings.setValue("operator_task", self._selected_task())
+            )
+            self.task_selector.setToolTip("Select which task Home pose and trajectory to use")
+            actions.addWidget(self.task_selector)
+            home_both = QPushButton("Home both arms")
+            home_both.setFocusPolicy(Qt.NoFocus)
+            home_both.clicked.connect(
+                lambda: self._send(
+                    "home_arm", {"side": "both", "task": self._selected_task()}
+                )
+            )
+            self.action_buttons.append(home_both)
+            home_both.setToolTip("Homes both arms and disengages followers")
+            actions.addWidget(home_both)
         layout.addLayout(actions)
 
         ready_box = QGroupBox("Shared Ready and task Home trajectory")
@@ -416,35 +431,38 @@ class OperatorWindow(QMainWindow):
         )
         self.action_buttons.append(self.ready_to_home_button)
         ready_layout.addWidget(self.ready_to_home_button)
+        if self.local_right_franka_hand:
+            self.ready_to_home_button.hide()
         layout.addWidget(ready_box)
 
-        preset_box = QGroupBox("Preset relative actions — 65% speed")
-        preset_layout = QHBoxLayout(preset_box)
-        self.preset_buttons: dict[str, QPushButton] = {}
-        preset_labels = {
-            "q": "Preset 1: left kuai1",
-            "w": "Preset 2: unconfigured (W)",
-            "e": "Preset 3: unconfigured (E)",
-        }
-        for key in ("q", "w", "e"):
-            button = self._button(
-                preset_labels[key], "run_preset", {"key": key}
+        if not self.local_right_franka_hand:
+            preset_box = QGroupBox("Preset relative actions — 65% speed")
+            preset_layout = QHBoxLayout(preset_box)
+            self.preset_buttons: dict[str, QPushButton] = {}
+            preset_labels = {
+                "q": "Preset 1: left kuai1",
+                "w": "Preset 2: unconfigured (W)",
+                "e": "Preset 3: unconfigured (E)",
+            }
+            for key in ("q", "w", "e"):
+                button = self._button(
+                    preset_labels[key], "run_preset", {"key": key}
+                )
+                button.setMinimumHeight(48)
+                button.setToolTip(
+                    "Rebase the saved relative tool path at the current measured "
+                    "end-effector pose, precheck every IK frame, then execute once."
+                )
+                self.preset_buttons[key] = button
+                preset_layout.addWidget(button)
+            stop_action = self._button("STOP PRESET", "stop_action")
+            stop_action.setMinimumHeight(48)
+            stop_action.setStyleSheet(
+                "background-color: #d47b22; color: white; font-weight: bold;"
             )
-            button.setMinimumHeight(48)
-            button.setToolTip(
-                "Rebase the saved relative tool path at the current measured "
-                "end-effector pose, precheck every IK frame, then execute once."
-            )
-            self.preset_buttons[key] = button
-            preset_layout.addWidget(button)
-        stop_action = self._button("STOP PRESET", "stop_action")
-        stop_action.setMinimumHeight(48)
-        stop_action.setStyleSheet(
-            "background-color: #d47b22; color: white; font-weight: bold;"
-        )
-        stop_action.setToolTip("Interrupt preset execution and re-anchor GELLO")
-        preset_layout.addWidget(stop_action)
-        layout.addWidget(preset_box)
+            stop_action.setToolTip("Interrupt preset execution and re-anchor GELLO")
+            preset_layout.addWidget(stop_action)
+            layout.addWidget(preset_box)
 
         shortcut_hint = QLabel(
             "Shortcuts: L 开始/停止录制 · Space 中间完成标记  |  "
@@ -578,6 +596,9 @@ class OperatorWindow(QMainWindow):
         # so holding a pedal cannot retrigger an action.
         self.shortcuts = []
         for key, (action, target, side) in PEDAL_BINDINGS.items():
+            if self.local_right_franka_hand and key == "A":
+                # A is the left pedal in local dual collection mode.
+                continue
             if action == "toggle":
                 slot = lambda side=side, target=target: (
                     self._shortcut_toggle_engage(side, target)
@@ -592,7 +613,7 @@ class OperatorWindow(QMainWindow):
             shortcut.activated.connect(slot)
             self.shortcuts.append(shortcut)
         self.preset_shortcuts = []
-        for key in PRESET_KEYS:
+        for key in (() if self.local_right_franka_hand else PRESET_KEYS):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.setContext(Qt.WindowShortcut)
             shortcut.setAutoRepeat(False)
@@ -612,7 +633,7 @@ class OperatorWindow(QMainWindow):
             self.collection_shortcuts.append(shortcut)
 
     def _shortcut_preset(self, key: str) -> None:
-        if self.connection_state == "connected":
+        if not self.local_right_franka_hand and self.connection_state == "connected":
             self._send("run_preset", {"key": key})
 
     def _shortcut_toggle_engage(self, side: str, target: str = "arm") -> None:
@@ -623,6 +644,8 @@ class OperatorWindow(QMainWindow):
             if target == "arm"
             else self.hand_engage_buttons
         )
+        if side not in buttons:
+            return
         button = buttons[side]
         if button.isChecked():
             self._send(f"disengage_{target}", {"side": side})
@@ -741,7 +764,8 @@ class OperatorWindow(QMainWindow):
                 button.setText("Start hand")
                 button.blockSignals(False)
         self.connect_action.setEnabled(state != "connected")
-        self.task_selector.setEnabled(ready)
+        if self.task_selector is not None:
+            self.task_selector.setEnabled(ready)
         if state == "disconnected":
             self.status_label.setPlainText(
                 "DISCONNECTED — backend status unavailable"
@@ -1092,11 +1116,10 @@ class OperatorWindow(QMainWindow):
             engaged = bool(hand_active.get(side))
             button.blockSignals(True)
             button.setChecked(engaged)
-            button.setText(
-                "Hand running"
-                if engaged
-                else "Start hand"
-            )
+            if side == "right" and self.local_right_franka_hand:
+                button.setText("Franka Hand active" if engaged else "Start Franka Hand")
+            else:
+                button.setText("Hand running" if engaged else "Start hand")
             button.blockSignals(False)
         for side, button in self.capture_home_buttons.items():
             button.setEnabled(

@@ -25,10 +25,10 @@ software_trigger_period: 0
 enable_color: true
 color_width: 640
 color_height: 400
-# CP4N5630008Z exposes color/640_400_20_mjpg over RTSP. The matching
-# resolution preset must be selected before the SDK enumerates profiles.
+# The local head-camera log reports 640x400@20 I420. Keep that observed
+# transport format explicit instead of allowing the SDK to choose silently.
 color_fps: 20
-color_format: "ANY"
+color_format: "I420"
 enable_color_auto_exposure: true
 color_exposure: 30 # 3ms
 color_gain: 16 # -1 default

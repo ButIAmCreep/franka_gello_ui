@@ -1,13 +1,29 @@
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+import json
 import math
+import struct
+import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .image_metadata import read_image_metadata
+from .archive_h264 import annexb_nal_types, inspect_h264_file
+from .collector_contract import (
+    ARCHIVE_ARM_STATUS_TOPIC,
+    FRANKA_HAND_ACTION_TOPIC,
+    FRANKA_HAND_ACCEPTED_EVENT_TOPIC,
+    FRANKA_HAND_ENGAGED_TOPIC,
+    FRANKA_HAND_EVENT_TOPIC,
+    FRANKA_HAND_RESULT_EVENT_TOPIC,
+    FRANKA_HAND_STATE_TOPIC,
+    LEFT_ARM_ACTION_TOPIC,
+    RIGHT_ARM_ACTION_TOPIC,
+)
 
 from teleop_core.contract import (
     COMMAND_STATUS_TOPIC,
@@ -28,6 +44,10 @@ from teleop_core.contract import (
 class StreamSamples:
     bag_times_ns: list[int] = field(default_factory=list)
     header_times_ns: list[int] = field(default_factory=list)
+    image_metadata: dict[str, Any] | None = None
+    camera_info_metadata: dict[str, Any] | None = None
+    video_metadata: dict[str, Any] | None = None
+    video_message_index: int = 0
 
 
 def _clock_timing_report(times: list[int]) -> dict[str, Any]:
@@ -135,6 +155,9 @@ def stream_timing_report(
         "bag_timing": bag_timing,
         "source_full_timing": source_full_timing,
         "source_timing": source_timing,
+        "image_metadata": samples.image_metadata,
+        "camera_info": samples.camera_info_metadata,
+        "video": samples.video_metadata,
     }
 
 
@@ -246,6 +269,9 @@ def _message_header_ns(message: Any) -> int | None:
     header = getattr(message, "header", None)
     stamp = getattr(header, "stamp", None)
     if stamp is None:
+        # foxglove_msgs/CompressedVideo stores acquisition time in timestamp.
+        stamp = getattr(message, "timestamp", None)
+    if stamp is None or not hasattr(stamp, "sec") or not hasattr(stamp, "nanosec"):
         return None
     timestamp = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
     return timestamp if timestamp > 0 else None
@@ -287,13 +313,21 @@ def inspect_bag(
     *,
     trim_start_sec: float = 0.0,
     trim_end_sec: float = 0.0,
+    supplemental_topics: Iterable[Any] = (),
+    require_archive_video: bool = False,
+    archive_video_profiles: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
-    """Read every recorded message and return completeness failures/report."""
+    """Validate required streams and report timing for supplemental channels."""
     import rosbag2_py
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
-    configured = {item.topic: item for item in topic_contracts}
+    primary = {item.topic: item for item in topic_contracts}
+    configured = dict(primary)
+    for item in supplemental_topics:
+        if item.topic in configured:
+            raise ValueError(f"duplicate configured topic: {item.topic}")
+        configured[item.topic] = item
     reader = rosbag2_py.SequentialReader()
     reader.open(
         rosbag2_py.StorageOptions(
@@ -310,9 +344,28 @@ def inspect_bag(
         for topic, type_name in actual_types.items()
         if topic in configured
     }
+    video_topic_roles = {
+        '/devices/orbbec_head/cameras/head/color/image_h264': 'head',
+        '/devices/orbbec_left/cameras/wrist_left/color/image_h264': 'wrist_left',
+        '/devices/orbbec_right/cameras/wrist_right/color/image_h264': 'wrist_right',
+    }
+    video_temp = tempfile.TemporaryDirectory(prefix='teleop_h264_audit-') if require_archive_video else None
+    video_paths = {
+        topic: Path(video_temp.name) / f'{role}.h264'
+        for topic, role in video_topic_roles.items()
+    } if video_temp is not None else {}
+    video_handles = {
+        topic: path.open('wb') for topic, path in video_paths.items()
+    }
     streams: dict[str, StreamSamples] = defaultdict(StreamSamples)
     content_failures: list[str] = []
-    telemetry_counters = {"velocity_sources": set()}
+    telemetry_counters = {
+        "velocity_sources": set(),
+        "franka_hand_accepted_goal_ids": set(),
+        "franka_hand_result_goal_ids": set(),
+        "franka_hand_failed_goal_ids": set(),
+        "franka_hand_result_accepted_times": {},
+    }
     engagement_samples: dict[str, list[tuple[int, bool]]] = defaultdict(list)
 
     while reader.has_next():
@@ -333,12 +386,51 @@ def inspect_bag(
                 header_ns = _message_header_ns(message)
             else:
                 header_ns = message.header_time_ns
+                descriptor = {
+                    "width": int(message.width),
+                    "height": int(message.height),
+                    "encoding": str(message.encoding),
+                    "step": int(message.step),
+                    "is_bigendian": int(message.is_bigendian),
+                }
+                if stream.image_metadata is None:
+                    stream.image_metadata = descriptor
+                elif stream.image_metadata != descriptor:
+                    if len(content_failures) < 100:
+                        content_failures.append(
+                            f"{topic}: Image dimensions or encoding changed during recording"
+                        )
+            if actual_types[topic] == "sensor_msgs/msg/CameraInfo":
+                roi = message.roi
+                descriptor = {
+                    "frame_id": str(message.header.frame_id),
+                    "width": int(message.width),
+                    "height": int(message.height),
+                    "distortion_model": str(message.distortion_model),
+                    "d": [float(value) for value in message.d],
+                    "k": [float(value) for value in message.k],
+                    "r": [float(value) for value in message.r],
+                    "p": [float(value) for value in message.p],
+                    "binning_x": int(message.binning_x),
+                    "binning_y": int(message.binning_y),
+                    "roi": {"x_offset": int(roi.x_offset), "y_offset": int(roi.y_offset),
+                            "height": int(roi.height), "width": int(roi.width),
+                            "do_rectify": bool(roi.do_rectify)},
+                }
+                if stream.camera_info_metadata is None:
+                    stream.camera_info_metadata = descriptor
+                elif stream.camera_info_metadata != descriptor and len(content_failures) < 100:
+                    content_failures.append(
+                        f"{topic}: CameraInfo calibration changed during recording"
+                    )
         except ValueError as error:
             if len(content_failures) < 100:
                 content_failures.append(f"{topic}: {error}")
             continue
         if header_ns is not None:
             stream.header_times_ns.append(header_ns)
+        if topic in video_handles:
+            video_handles[topic].write(bytes(message.data))
         try:
             _inspect_message_content(
                 topic,
@@ -353,7 +445,33 @@ def inspect_bag(
             if len(content_failures) < 100:
                 content_failures.append(str(error))
 
-    required = [item for item in configured.values() if item.required]
+    for handle in video_handles.values():
+        handle.flush()
+        handle.close()
+    if require_archive_video:
+        if not isinstance(archive_video_profiles, Mapping):
+            content_failures.append('archive video profile is unavailable for bitstream verification')
+        elif set(archive_video_profiles) != {'head', 'wrist_left', 'wrist_right'}:
+            content_failures.append('archive video profile does not define exactly the three configured cameras')
+        else:
+            for topic, role in video_topic_roles.items():
+                try:
+                    profile = archive_video_profiles[role]
+                    if not isinstance(profile, Mapping):
+                        raise ValueError(f'{role}: profile is not a mapping')
+                    if profile.get('output_topic') != topic:
+                        raise ValueError(f'{role}: profile output topic does not match the archive channel')
+                    bitstream = inspect_h264_file(video_paths[topic], profile)
+                    streams[topic].video_metadata = streams[topic].video_metadata or {}
+                    streams[topic].video_metadata['bitstream'] = bitstream
+                except (KeyError, OSError, ValueError, json.JSONDecodeError,
+                        subprocess.SubprocessError) as error:
+                    if len(content_failures) < 100:
+                        content_failures.append(f'{topic}: H.264 bitstream audit failed: {error}')
+        if video_temp is not None:
+            video_temp.cleanup()
+
+    required = [item for item in primary.values() if item.required]
     all_times = [
         timestamp
         for item in required
@@ -413,6 +531,10 @@ def inspect_bag(
     boundary_warnings: list[str] = []
     mode_aware_action_topics = {
         VALIDATED_COMMAND_TOPIC,
+        LEFT_ARM_ACTION_TOPIC,
+        RIGHT_ARM_ACTION_TOPIC,
+        FRANKA_HAND_ACTION_TOPIC,
+        FRANKA_HAND_EVENT_TOPIC,
         *(WUJI_COMMAND_TOPIC.format(side=side) for side in ("left", "right")),
     }
     for item in required:
@@ -452,6 +574,35 @@ def inspect_bag(
                     max_gap_ms=float(item.max_gap_ms),
                     trim_start_sec=trim_start_sec,
                     trim_end_sec=trim_end_sec,
+                )
+            )
+
+    # Supplemental channels may be sparse (e.g. /tf_static), so inspect
+    # their messages and report timestamps without applying stream-rate rules.
+    for topic in configured.keys() - {item.topic for item in required}:
+        reports[topic] = stream_timing_report(
+            streams[topic], global_start_ns=global_start_ns, global_end_ns=global_end_ns,
+            global_source_start_ns=common_source_start_ns,
+            global_source_end_ns=common_source_end_ns,
+            trim_start_sec=trim_start_sec, trim_end_sec=trim_end_sec,
+        )
+
+    # Local-dual archives keep the safety-gateway output in standard,
+    # side-specific device channels. Other workflows retain the combined bus.
+    for side, action_topic in (
+        ("left", LEFT_ARM_ACTION_TOPIC),
+        ("right", RIGHT_ARM_ACTION_TOPIC),
+    ):
+        action_policy = configured.get(action_topic)
+        if action_policy is not None:
+            failures.extend(
+                _engaged_action_failures(
+                    name=action_topic,
+                    engagement=engagement_samples[f"arm:{side}"],
+                    action_times=streams[action_topic].header_times_ns,
+                    max_gap_ms=float(action_policy.max_gap_ms),
+                    window_start_ns=source_effective_start_ns,
+                    window_end_ns=source_effective_end_ns,
                 )
             )
 
@@ -519,6 +670,68 @@ def inspect_bag(
                 )
             )
 
+    franka_hand_status_policy = configured.get(FRANKA_HAND_ENGAGED_TOPIC)
+    franka_hand_action_policy = configured.get(FRANKA_HAND_ACTION_TOPIC)
+    if franka_hand_status_policy is not None and franka_hand_action_policy is not None:
+        failures.extend(
+            _engaged_action_failures(
+                name=FRANKA_HAND_ACTION_TOPIC,
+                engagement=engagement_samples["franka_hand:right"],
+                action_times=streams[FRANKA_HAND_ACTION_TOPIC].header_times_ns,
+                max_gap_ms=float(franka_hand_action_policy.max_gap_ms),
+                window_start_ns=source_effective_start_ns,
+                window_end_ns=source_effective_end_ns,
+                require_continuous=False,
+            )
+        )
+        accepted_ids = telemetry_counters["franka_hand_accepted_goal_ids"]
+        result_ids = telemetry_counters["franka_hand_result_goal_ids"]
+        failed_ids = telemetry_counters["franka_hand_failed_goal_ids"]
+        if not accepted_ids:
+            failures.append("right Franka Hand has no driver-accepted goal event")
+        if accepted_ids.difference(result_ids):
+            failures.append(
+                "right Franka Hand has accepted goals without a completed result: "
+                + ", ".join(sorted(accepted_ids.difference(result_ids)))
+            )
+        unmatched_results = result_ids.difference(accepted_ids)
+        accepted_times = telemetry_counters["franka_hand_result_accepted_times"]
+        started_before_recording, missing_in_recording = _classify_franka_hand_unmatched_results(
+            unmatched_results, accepted_times, global_start_ns
+        )
+        if started_before_recording:
+            boundary_warnings.append(
+                "right Franka Hand goals began before the recording: "
+                + ", ".join(sorted(started_before_recording))
+            )
+        if missing_in_recording:
+            failures.append(
+                "right Franka Hand has results without matching accepted goals: "
+                + ", ".join(sorted(missing_in_recording))
+            )
+        if failed_ids:
+            failures.append(
+                "right Franka Hand driver reported failed goals: "
+                + ", ".join(sorted(failed_ids))
+            )
+
+    if require_archive_video:
+        for video in (
+            '/devices/orbbec_head/cameras/head/color/image_h264',
+            '/devices/orbbec_left/cameras/wrist_left/color/image_h264',
+            '/devices/orbbec_right/cameras/wrist_right/color/image_h264',
+        ):
+            encoded = streams[video]
+            if not encoded.bag_times_ns:
+                failures.append(f"{video}: encoded video is missing")
+            elif (len(encoded.header_times_ns) != len(encoded.bag_times_ns)
+                  or encoded.video_message_index != len(encoded.bag_times_ns)):
+                failures.append(f"{video}: encoded frame count or capture timestamps are incomplete")
+            elif encoded.video_metadata is None:
+                failures.append(f"{video}: H.264 access units were not validated")
+            elif 'bitstream' not in encoded.video_metadata:
+                failures.append(f"{video}: H.264 VUI and full-stream decode were not verified")
+
     for field_name in _TELEMETRY_COUNTER_FIELDS:
         delta = int(telemetry_counters.get(f"delta_{field_name}", 0))
         if delta > 0:
@@ -551,9 +764,18 @@ def inspect_bag(
             **{
                 key: value
                 for key, value in telemetry_counters.items()
-                if key != "velocity_sources"
+                if key != "velocity_sources" and not isinstance(value, set)
             },
             "velocity_sources": velocity_sources,
+            "franka_hand_accepted_goal_count": len(
+                telemetry_counters["franka_hand_accepted_goal_ids"]
+            ),
+            "franka_hand_result_goal_count": len(
+                telemetry_counters["franka_hand_result_goal_ids"]
+            ),
+            "franka_hand_failed_goal_ids": sorted(
+                telemetry_counters["franka_hand_failed_goal_ids"]
+            ),
         },
         "engagement": {
             key: {
@@ -567,6 +789,18 @@ def inspect_bag(
     return tuple(dict.fromkeys(failures)), report
 
 
+def _classify_franka_hand_unmatched_results(
+    unmatched: set[str], accepted_times: dict[str, int], bag_start_ns: int,
+) -> tuple[set[str], set[str]]:
+    # Only classify an unmatched result as a boundary crossing when the
+    # driver recorded its acceptance timestamp before this bag began.
+    before_start = {
+        goal_id for goal_id in unmatched
+        if goal_id in accepted_times and accepted_times[goal_id] < bag_start_ns
+    }
+    return before_start, unmatched.difference(before_start)
+
+
 def _inspect_message_content(
     topic: str,
     message: Any,
@@ -578,10 +812,117 @@ def _inspect_message_content(
 ) -> None:
     if engagement_samples is None:
         engagement_samples = defaultdict(list)
+    if topic.endswith("/color/image_h264"):
+        if str(message.format).lower() != "h264":
+            raise ValueError(f"{topic}: CompressedVideo.format must be h264")
+        if not str(message.frame_id):
+            raise ValueError(f"{topic}: CompressedVideo.frame_id is empty")
+        payload = bytes(message.data)
+        nal_types = annexb_nal_types(payload)
+        first_vcl = next((index for index, kind in enumerate(nal_types) if kind in (1, 5)), None)
+        if first_vcl is None:
+            raise ValueError(f"{topic}: H.264 access unit contains no VCL NAL")
+        keyframe = nal_types[first_vcl] == 5
+        stream = streams[topic]
+        frame_index = stream.video_message_index
+        if keyframe != (frame_index % 30 == 0):
+            raise ValueError(f"{topic}: IDR does not match the configured 30-frame GOP")
+        if keyframe and (7 not in nal_types[:first_vcl] or 8 not in nal_types[:first_vcl]):
+            raise ValueError(f"{topic}: IDR is missing SPS/PPS before its first slice")
+        if stream.video_metadata is None:
+            stream.video_metadata = {
+                "format": "h264", "frame_count": 0, "keyframe_indices": [],
+                "annex_b": True,
+            }
+        stream.video_metadata["frame_count"] += 1
+        if keyframe:
+            stream.video_metadata["keyframe_indices"].append(frame_index)
+        stream.video_message_index += 1
+        return
+    if topic in {FRANKA_HAND_ACCEPTED_EVENT_TOPIC, FRANKA_HAND_RESULT_EVENT_TOPIC}:
+        try:
+            event = json.loads(str(message.data))
+        except (json.JSONDecodeError, TypeError) as error:
+            raise ValueError(f"{topic}: invalid JSON event") from error
+        if not isinstance(event, dict):
+            raise ValueError(f"{topic}: JSON event must be an object")
+        goal_id = event.get("goal_id")
+        if not isinstance(goal_id, str) or not goal_id or len(goal_id) > 128:
+            raise ValueError(f"{topic}: missing or invalid goal_id")
+        event_type = event.get("event_type")
+        if (
+            not isinstance(event.get("event_id"), str)
+            or not event["event_id"]
+            or event.get("phase") != "instant"
+            or event.get("severity") not in {"info", "warning", "error", "fatal"}
+            or type(event.get("stamp_ns")) is not int
+            or event["stamp_ns"] <= 0
+            or event.get("device_id") != "franka_hand_right"
+            or event.get("topic") != FRANKA_HAND_ACTION_TOPIC
+            or not isinstance(event.get("error_code"), str)
+            or not isinstance(event.get("description"), str)
+        ):
+            raise ValueError(f"{topic}: event does not match the archive event schema")
+        if event_type == "franka_hand_accepted":
+            width = event.get("width_m")
+            accepted_ns = event.get("accepted_ros_ns")
+            if (isinstance(width, bool) or not isinstance(width, (int, float))
+                    or not math.isfinite(float(width)) or not 0.0 <= float(width) <= 0.08
+                    or type(accepted_ns) is not int or accepted_ns <= 0
+                    or event["stamp_ns"] != accepted_ns):
+                raise ValueError(f"{topic}: invalid accepted action metadata")
+            telemetry_counters["franka_hand_accepted_goal_ids"].add(goal_id)
+        elif event_type == "franka_hand_result":
+            succeeded = event.get("succeeded")
+            cancelled = event.get("cancelled", False)
+            result_ns = event.get("result_ros_ns")
+            if (type(succeeded) is not bool or type(cancelled) is not bool
+                    or type(result_ns) is not int or result_ns <= 0
+                    or event["stamp_ns"] != result_ns):
+                raise ValueError(f"{topic}: invalid action result metadata")
+            accepted_ns = event.get("accepted_ros_ns")
+            if accepted_ns is not None:
+                if type(accepted_ns) is not int or accepted_ns <= 0 or accepted_ns > result_ns:
+                    raise ValueError(f"{topic}: invalid accepted action timestamp")
+                telemetry_counters.setdefault("franka_hand_result_accepted_times", {})[goal_id] = accepted_ns
+            telemetry_counters["franka_hand_result_goal_ids"].add(goal_id)
+            if not succeeded and not cancelled:
+                telemetry_counters["franka_hand_failed_goal_ids"].add(goal_id)
+        else:
+            raise ValueError(f"{topic}: unknown Franka Hand event_type {event_type!r}")
+        return
     hand_names = {
         "left": WUJI_LEFT_JOINT_NAMES,
         "right": WUJI_RIGHT_JOINT_NAMES,
     }
+    if topic in {FRANKA_HAND_ACTION_TOPIC, FRANKA_HAND_STATE_TOPIC}:
+        _validate_named_message(
+            message,
+            ("right_franka_hand_width_m",),
+            fields=("position",),
+            label=(
+                "right Franka Hand action"
+                if topic == FRANKA_HAND_ACTION_TOPIC
+                else "right Franka Hand measured width"
+            ),
+        )
+        if any(float(value) < 0.0 or float(value) > 0.08 for value in message.position):
+            raise ValueError(f"{topic}: width must be in [0, 0.08] m")
+        return
+    if topic == FRANKA_HAND_ENGAGED_TOPIC:
+        _validate_named_message(
+            message,
+            ("right_franka_hand_engaged",),
+            fields=("position",),
+            label="right Franka Hand engagement",
+        )
+        values = [float(value) for value in message.position]
+        if values[0] not in (0.0, 1.0):
+            raise ValueError("right Franka Hand engagement must be 0 or 1")
+        engagement_samples["franka_hand:right"].append(
+            (header_ns if header_ns is not None else bag_time_ns, bool(values[0]))
+        )
+        return
     if topic == "/cam0/depth/image_raw":
         height = int(message.height)
         width = int(message.width)
@@ -596,6 +937,29 @@ def _inspect_message_content(
             )
         if step != width * 2 or len(message.data) != step * height:
             raise ValueError("head depth byte layout is not packed uint16")
+        return
+    if topic == '/devices/orbbec_head/cameras/head/depth/image_raw/compressedDepth':
+        payload = bytes(message.data)
+        if message.format != '16UC1; compressedDepth rvl' or len(payload) < 24:
+            raise ValueError('archived head depth must be a nonempty 16UC1 compressedDepth RVL payload')
+        depth_format, _, _, width, height = struct.unpack_from('<iffII', payload)
+        if depth_format != 0 or (width, height) != (640, 400) or (len(payload) - 20) % 4:
+            raise ValueError('archived head depth RVL header, dimensions, or word alignment is invalid')
+        return
+    if topic in {LEFT_ARM_ACTION_TOPIC, RIGHT_ARM_ACTION_TOPIC}:
+        expected = (
+            LEFT_COMMAND_JOINT_NAMES
+            if topic == LEFT_ARM_ACTION_TOPIC
+            else RIGHT_COMMAND_JOINT_NAMES
+        )
+        _validate_named_message(
+            message,
+            expected,
+            fields=("position",),
+            label=("left" if topic == LEFT_ARM_ACTION_TOPIC else "right")
+            + " safety-gateway arm action",
+            allow_extra_names=True,
+        )
         return
     if topic == VALIDATED_COMMAND_TOPIC:
         names = set(str(name) for name in message.name)
@@ -619,6 +983,22 @@ def _inspect_message_content(
                 if header_ns is not None:
                     virtual.header_times_ns.append(header_ns)
         return
+    if topic == ARCHIVE_ARM_STATUS_TOPIC:
+        entries = [item for item in message.status if item.name == "dual_arm_command_gateway"]
+        if len(entries) != 1:
+            raise ValueError("archive arm diagnostic must contain one gateway status")
+        item = entries[0]
+        if item.level not in (0, b"\x00"):
+            raise ValueError("arm command status reports faults: " + str(item.message))
+        values = {str(entry.key): str(entry.value) for entry in item.values}
+        for side in ("left", "right"):
+            value = values.get(f"{side}_accepted")
+            if value not in ("true", "false"):
+                raise ValueError(f"arm diagnostic has invalid {side} acceptance")
+            engagement_samples[f"arm:{side}"].append(
+                (header_ns if header_ns is not None else bag_time_ns, value == "true")
+            )
+        return
     if topic == COMMAND_STATUS_TOPIC:
         accepted = {str(side) for side in message.accepted_sides}
         unknown = accepted.difference({"left", "right"})
@@ -635,7 +1015,7 @@ def _inspect_message_content(
             )
         return
     for side in ("left", "right"):
-        if topic == f"/{side}/franka/joint_states":
+        if topic == f"/devices/fr3_{side}/state/joints":
             expected = (
                 DATA_LEFT_ARM_JOINT_NAMES
                 if side == "left"
@@ -746,6 +1126,7 @@ def _engaged_action_failures(
     max_gap_ms: float,
     window_start_ns: int | None = None,
     window_end_ns: int | None = None,
+    require_continuous: bool = True,
 ) -> list[str]:
     """Require fresh actions only while the corresponding side is engaged."""
     if not engagement:
@@ -760,6 +1141,19 @@ def _engaged_action_failures(
         return [f"{name}: side was never engaged during the episode"]
     if not action_times:
         return [f"{name}: no messages while side was engaged"]
+
+    if not require_continuous:
+        max_gap_ns = int(max_gap_ms * 1_000_000)
+        nearest = min(
+            abs(action_time - engaged_time)
+            for engaged_time in engaged_times
+            for action_time in action_times
+        )
+        if nearest > max_gap_ns:
+            return [
+                f"{name}: no accepted action within {max_gap_ms:.1f} ms of an engaged sample"
+            ]
+        return []
 
     max_gap_ns = int(max_gap_ms * 1_000_000)
     # Arm status is published immediately before the validated action in the
