@@ -1,8 +1,0 @@
-# Add only archive-video dependencies to the already installed, working image.
-# Build as a separate tag; do not replace the live teleoperation image.
-ARG ARCHIVE_BASE_IMAGE=franka-upper-body-teleop:latest
-FROM ${ARCHIVE_BASE_IMAGE}
-SHELL ["/bin/bash", "-c"]
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg python3-av ros-humble-foxglove-msgs \
-    && rm -rf /var/lib/apt/lists/*

@@ -28,8 +28,10 @@ from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -40,6 +42,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -172,7 +175,35 @@ class OperatorWindow(QMainWindow):
         )
         self.collection_host = collection_host or "127.0.0.1"
         self.collection_port = int(collection_port or 5592)
-        self.setWindowTitle(f"Teleop operator - {self.host}:{self.port}")
+        self.setWindowTitle(f"FRANKA数采工作站 - {self.host}:{self.port}")
+        self.setMinimumSize(820, 600)
+        self.setStyleSheet(
+            "QMainWindow, QWidget { background: #f2f5f6; color: #173746; }"
+            "QMenuBar { background: #102f40; color: #ffffff; padding: 6px; }"
+            "QMenuBar::item:selected { background: #087f9c; }"
+            "QGroupBox { background: #ffffff; border: 1px solid #c8dbe1; "
+            "border-top: 3px solid #08a6c8; border-radius: 8px; "
+            "margin-top: 12px; padding: 12px; font-weight: 600; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }"
+            "QPushButton { background: #ffffff; border: 1px solid #b7cbd2; "
+            "border-radius: 6px; padding: 9px 12px; min-height: 24px; }"
+            "QPushButton:hover { background: #e2f5f8; border-color: #08a6c8; }"
+            "QPushButton:checked { background: #d6f1f4; border-color: #078ba8; }"
+            "QPushButton:disabled { color: #9aaab0; background: #e8edef; }"
+            "QPlainTextEdit { background: #ffffff; border: 1px solid #c8dbe1; "
+            "border-radius: 5px; }"
+            "QStatusBar { background: #102f40; color: #d9edf1; }"
+            "QFrame#workstation_header { background: #102f40; border-radius: 10px; }"
+            "QLabel#workstation_mark { background: #00a6c8; color: #ffffff; "
+            "border-radius: 8px; font-size: 17px; font-weight: 800; }"
+            "QLabel#workstation_title { background: transparent; color: #ffffff; "
+            "font-size: 22px; font-weight: 700; }"
+            "QLabel#workstation_subtitle { background: transparent; color: #86d8e7; "
+            "font-size: 10px; font-weight: 700; letter-spacing: 1px; }"
+            "QLabel#workstation_mode { background: #173f52; color: #d6edf2; "
+            "border: 1px solid #285a6c; border-radius: 14px; padding: 8px 14px; "
+            "font-size: 12px; font-weight: 600; }"
+        )
         self.next_request_id = 1
         self.pending: dict[int, str] = {}
         self.buffer = b""
@@ -192,6 +223,8 @@ class OperatorWindow(QMainWindow):
         self.collection_status: dict = {}
         self.quality_dialog: QualityDialog | None = None
         self.quality_prompted: set[str] = set()
+        self._backend_feedback_lines: list[str] = []
+        self._collection_feedback_lines: list[str] = []
 
         self.socket = QTcpSocket(self)
         self.socket.readyRead.connect(self._read_responses)
@@ -229,52 +262,148 @@ class OperatorWindow(QMainWindow):
 
     # ------------------------------------------------------------------ ui
     def _build_ui(self) -> None:
-        connection_menu = self.menuBar().addMenu("&Connection")
-        self.connect_action = QAction("Connect...", self)
+        connection_menu = self.menuBar().addMenu("连接")
+        self.connect_action = QAction("连接设置...", self)
         self.connect_action.setShortcut("Ctrl+K")
         self.connect_action.triggered.connect(self._open_connection_dialog)
         connection_menu.addAction(self.connect_action)
         connection_menu.addSeparator()
-        quit_action = QAction("Quit", self)
+        quit_action = QAction("退出", self)
         quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         connection_menu.addAction(quit_action)
 
         root = QWidget(self)
         layout = QVBoxLayout(root)
+        layout.setSpacing(10)
 
-        layout.addWidget(QLabel("System status"))
+        header = QFrame(root)
+        header.setObjectName("workstation_header")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(16, 12, 16, 12)
+        header_layout.setSpacing(14)
+
+        brand_mark = QLabel("FR")
+        brand_mark.setObjectName("workstation_mark")
+        brand_mark.setAlignment(Qt.AlignCenter)
+        brand_mark.setFixedSize(54, 48)
+        header_layout.addWidget(brand_mark)
+
+        brand_text = QVBoxLayout()
+        brand_text.setSpacing(1)
+        subtitle = QLabel("FRANKA  ·  DUAL ARM DATA COLLECTION")
+        subtitle.setObjectName("workstation_subtitle")
+        title = QLabel("FRANKA数采工作站")
+        title.setObjectName("workstation_title")
+        brand_text.addWidget(subtitle)
+        brand_text.addWidget(title)
+        header_layout.addLayout(brand_text)
+        header_layout.addSpacing(8)
+
+        self.connection_indicator = QLabel("● 正在连接控制端")
+        self.connection_indicator.setObjectName("connection_indicator")
+        self.connection_indicator.setAlignment(Qt.AlignCenter)
+        self.connection_indicator.setMinimumWidth(230)
+        self.connection_indicator.setContentsMargins(10, 8, 10, 8)
+        header_layout.addWidget(self.connection_indicator, stretch=1)
+
+        mode_label = QLabel("双臂遥操作  ·  数据采集")
+        mode_label.setObjectName("workstation_mode")
+        mode_label.setAlignment(Qt.AlignCenter)
+        header_layout.addWidget(mode_label)
+        layout.addWidget(header)
+
+        layout.addWidget(QLabel("系统状态"))
         self.status_label = QPlainTextEdit("-")
         self.status_label.setReadOnly(True)
-        self.status_label.setMinimumHeight(240)
+        self.status_label.setMinimumHeight(55)
+        self.status_label.setMaximumHeight(85)
         self.status_label.setFont(
             QFontDatabase.systemFont(QFontDatabase.FixedFont)
         )
-        layout.addWidget(self.status_label, stretch=2)
+        layout.addWidget(self.status_label)
+
+        telemetry_box = QGroupBox("设备状态")
+        telemetry_grid = QGridLayout(telemetry_box)
+        self.telemetry_labels = {}
+        self.telemetry_details = {}
+        self.telemetry_lamps = {}
+        self.telemetry_titles = {}
+        telemetry_names = (
+            ("left_arm", "左臂（172.16.26.3）"),
+            ("right_arm", "右臂（172.16.26.2）"),
+            ("right_hand", "Franka Hand"), ("head_camera", "头部相机"),
+            ("left_wrist_camera", "左腕相机"), ("right_wrist_camera", "右腕相机"),
+        )
+        for index, (key, title) in enumerate(telemetry_names):
+            cell = QWidget(telemetry_box)
+            cell_layout = QVBoxLayout(cell)
+            cell_layout.setContentsMargins(3, 2, 3, 2)
+            cell_layout.setSpacing(1)
+            primary_row = QHBoxLayout()
+            lamp = QLabel("●")
+            lamp.setFixedWidth(14)
+            lamp.setStyleSheet("color: #c62828; font-size: 12px;")
+            label = QLabel(f"{title}：等待数据")
+            label.setStyleSheet("font-size: 13px; padding: 3px;")
+            primary_row.addWidget(lamp)
+            primary_row.addWidget(label)
+            primary_row.addStretch(1)
+            cell_layout.addLayout(primary_row)
+            details = QLabel()
+            details.setWordWrap(True)
+            details.setStyleSheet(
+                "color: #607984; font-size: 11px; padding-left: 17px;"
+            )
+            cell_layout.addWidget(details)
+            telemetry_grid.addWidget(cell, index // 3, index % 3)
+            self.telemetry_labels[key] = label
+            self.telemetry_details[key] = details
+            self.telemetry_lamps[key] = lamp
+            self.telemetry_titles[key] = title
+        layout.addWidget(telemetry_box)
 
         collection_box = QGroupBox("数据采集（独立采集终端）")
-        collection_layout = QHBoxLayout(collection_box)
-        self.collection_status_label = QLabel("OFFLINE — 请启动采集终端")
-        self.collection_status_label.setMinimumWidth(330)
+        collection_box.setMinimumHeight(140)
+        collection_layout = QVBoxLayout(collection_box)
+        collection_info_layout = QHBoxLayout()
+        self.collection_status_label = QLabel("离线 · 请启动采集终端")
+        self.collection_status_label.setMinimumWidth(220)
+        self.collection_status_label.setMinimumHeight(40)
         self.collection_status_label.setStyleSheet(
-            "color: #777; font-weight: bold;"
+            "color: #777; font-weight: bold; font-size: 15px;"
         )
-        collection_layout.addWidget(self.collection_status_label, stretch=2)
-        self.collection_record_button = QPushButton("开始录制 (L)")
+        collection_info_layout.addWidget(self.collection_status_label, stretch=2)
+        self.collection_path_label = QLabel("保存位置：等待采集器")
+        self.collection_path_label.setStyleSheet("font-size: 13px;")
+        self.collection_path_label.setWordWrap(True)
+        collection_info_layout.addWidget(self.collection_path_label, stretch=2)
+        collection_layout.addLayout(collection_info_layout)
+
+        collection_buttons_layout = QHBoxLayout()
+        self.collection_path_button = QPushButton("选择保存位置")
+        self.collection_path_button.setFocusPolicy(Qt.NoFocus)
+        self.collection_path_button.setMinimumHeight(48)
+        self.collection_path_button.setStyleSheet(
+            "font-size: 14px; padding: 5px 8px;"
+        )
+        self.collection_path_button.clicked.connect(self._choose_collection_directory)
+        collection_buttons_layout.addWidget(self.collection_path_button)
+        self.collection_record_button = QPushButton("开始录制（L）")
         self.collection_record_button.setFocusPolicy(Qt.NoFocus)
         self.collection_record_button.clicked.connect(
             self._toggle_collection_recording
         )
-        self.collection_milestone_button = QPushButton("中间完成标记 (Space)")
+        self.collection_milestone_button = QPushButton("记录完成标记（空格）")
         self.collection_milestone_button.setFocusPolicy(Qt.NoFocus)
         self.collection_milestone_button.clicked.connect(self._mark_collection_milestone)
-        self.collection_discard_button = QPushButton("丢弃最近一次")
+        self.collection_discard_button = QPushButton("丢弃最近一条")
         self.collection_discard_button.setFocusPolicy(Qt.NoFocus)
         self.collection_discard_button.setStyleSheet("color: #a35b00;")
         self.collection_discard_button.clicked.connect(
             lambda: self._send_collection("discard")
         )
-        self.collection_quality_button = QPushButton("数据质量")
+        self.collection_quality_button = QPushButton("数据评价")
         self.collection_quality_button.setFocusPolicy(Qt.NoFocus)
         self.collection_quality_button.clicked.connect(self._open_quality_dialog)
         for button in (
@@ -284,7 +413,15 @@ class OperatorWindow(QMainWindow):
             self.collection_quality_button,
         ):
             button.setEnabled(False)
-            collection_layout.addWidget(button)
+            button.setMinimumHeight(48)
+            color = (
+                "color: #a35b00;"
+                if button is self.collection_discard_button
+                else ""
+            )
+            button.setStyleSheet(f"font-size: 14px; padding: 5px 8px; {color}")
+            collection_buttons_layout.addWidget(button)
+        collection_layout.addLayout(collection_buttons_layout)
         layout.addWidget(collection_box)
 
         sides_row = QHBoxLayout()
@@ -298,10 +435,10 @@ class OperatorWindow(QMainWindow):
         # Compatibility alias used by existing integrations and tests.
         self.engage_buttons = self.arm_engage_buttons
         for side in SIDES:
-            box = QGroupBox(side.capitalize())
+            box = QGroupBox("左臂" if side == "left" else "右臂")
             grid = QGridLayout(box)
             hold_key = ARM_HOLD_KEY_HINTS[side]
-            arm_engage = QPushButton("Start arm")
+            arm_engage = QPushButton("启动机械臂")
             arm_engage.setCheckable(True)
             arm_engage.setFocusPolicy(Qt.NoFocus)
             arm_engage.setMinimumHeight(56)
@@ -314,7 +451,7 @@ class OperatorWindow(QMainWindow):
             self.arm_engage_buttons[side] = arm_engage
             grid.addWidget(arm_engage, 0, 0)
 
-            arm_hold = QPushButton(f"Hold arm ({hold_key})")
+            arm_hold = QPushButton(f"保持机械臂（{hold_key}）")
             arm_hold.setCheckable(True)
             arm_hold.setFocusPolicy(Qt.NoFocus)
             arm_hold.setMinimumHeight(48)
@@ -331,12 +468,12 @@ class OperatorWindow(QMainWindow):
             grid.addWidget(arm_hold, 1, 0)
 
             if not self.local_right_franka_hand or side == "right":
-                hand_engage = QPushButton("Start hand")
+                hand_engage = QPushButton("启动灵巧手")
                 hand_engage.setCheckable(True)
                 hand_engage.setFocusPolicy(Qt.NoFocus)
                 hand_engage.setMinimumHeight(56)
                 if side == "right" and self.local_right_franka_hand:
-                    hand_engage.setText("Start Franka Hand")
+                    hand_engage.setText("启动 Franka Hand")
                     hand_engage.setToolTip(
                         "Enable right GELLO motor 8 input for the right Franka Hand"
                     )
@@ -352,7 +489,7 @@ class OperatorWindow(QMainWindow):
                 grid.addWidget(hand_engage, 2, 0)
 
             if not self.local_right_franka_hand:
-                capture_home = QPushButton("Record arm + hand as Home")
+                capture_home = QPushButton("记录机械臂和手为任务初始位")
                 capture_home.setFocusPolicy(Qt.NoFocus)
                 capture_home.setToolTip(
                     "Save this arm and its Wuji Hand 2 measured joints as task Home. "
@@ -366,13 +503,13 @@ class OperatorWindow(QMainWindow):
                 self.action_buttons.append(capture_home)
                 grid.addWidget(capture_home, 3, 0)
 
-                open_hand = self._button("Open hand", "open_hand", {"side": side})
+                open_hand = self._button("张开灵巧手", "open_hand", {"side": side})
                 grid.addWidget(open_hand, 4, 0)
             sides_row.addWidget(box)
         layout.addLayout(sides_row)
 
         actions = QHBoxLayout()
-        disengage_all = self._button("DISENGAGE ALL", "disengage_all")
+        disengage_all = self._button("全部停止跟随", "disengage_all")
         disengage_all.setMinimumHeight(64)
         disengage_all.setStyleSheet(
             "background-color: #a83232; color: white; font-weight: bold;"
@@ -380,7 +517,7 @@ class OperatorWindow(QMainWindow):
         actions.addWidget(disengage_all, stretch=2)
         if not self.local_right_franka_hand:
             open_both_hands = self._button(
-                "Open both hands", "open_hand", {"side": "both"}
+                "双手张开", "open_hand", {"side": "both"}
             )
             actions.addWidget(open_both_hands)
         self.task_selector = None
@@ -398,7 +535,7 @@ class OperatorWindow(QMainWindow):
             )
             self.task_selector.setToolTip("Select which task Home pose and trajectory to use")
             actions.addWidget(self.task_selector)
-            home_both = QPushButton("Home both arms")
+            home_both = QPushButton("双臂回零位")
             home_both.setFocusPolicy(Qt.NoFocus)
             home_both.clicked.connect(
                 lambda: self._send(
@@ -411,14 +548,15 @@ class OperatorWindow(QMainWindow):
         layout.addLayout(actions)
 
         ready_box = QGroupBox("Shared Ready and task Home trajectory")
+        ready_box.setTitle("双臂就绪位和任务初始位")
         ready_layout = QHBoxLayout(ready_box)
-        self.capture_ready_button = QPushButton("Record both arms as Ready")
+        self.capture_ready_button = QPushButton("记录当前位置为就绪位")
         self.capture_ready_button.setFocusPolicy(Qt.NoFocus)
         self.capture_ready_button.clicked.connect(self._confirm_capture_ready)
         self.action_buttons.append(self.capture_ready_button)
         ready_layout.addWidget(self.capture_ready_button)
-        ready_layout.addWidget(self._button("Move both arms to Ready", "move_ready"))
-        self.ready_to_home_button = QPushButton("Ready to Home")
+        ready_layout.addWidget(self._button("双臂移动到就绪位", "move_ready"))
+        self.ready_to_home_button = QPushButton("就绪位移动到任务位")
         self.ready_to_home_button.setFocusPolicy(Qt.NoFocus)
         self.ready_to_home_button.clicked.connect(
             lambda: self._send(
@@ -436,13 +574,13 @@ class OperatorWindow(QMainWindow):
         layout.addWidget(ready_box)
 
         if not self.local_right_franka_hand:
-            preset_box = QGroupBox("Preset relative actions — 65% speed")
+            preset_box = QGroupBox("预设动作 · 速度 65%")
             preset_layout = QHBoxLayout(preset_box)
             self.preset_buttons: dict[str, QPushButton] = {}
             preset_labels = {
-                "q": "Preset 1: left kuai1",
-                "w": "Preset 2: unconfigured (W)",
-                "e": "Preset 3: unconfigured (E)",
+                "q": "预设动作 1：左臂快速动作",
+                "w": "预设动作 2：未配置（W）",
+                "e": "预设动作 3：未配置（E）",
             }
             for key in ("q", "w", "e"):
                 button = self._button(
@@ -455,7 +593,7 @@ class OperatorWindow(QMainWindow):
                 )
                 self.preset_buttons[key] = button
                 preset_layout.addWidget(button)
-            stop_action = self._button("STOP PRESET", "stop_action")
+            stop_action = self._button("停止预设动作", "stop_action")
             stop_action.setMinimumHeight(48)
             stop_action.setStyleSheet(
                 "background-color: #d47b22; color: white; font-weight: bold;"
@@ -465,24 +603,30 @@ class OperatorWindow(QMainWindow):
             layout.addWidget(preset_box)
 
         shortcut_hint = QLabel(
-            "Shortcuts: L 开始/停止录制 · Space 中间完成标记  |  "
+            "快捷键：L 开始/停止录制 · 空格 记录完成标记  |  "
             "A left Hold · Q right Hold"
         )
         shortcut_hint.setStyleSheet("color: #666;")
         layout.addWidget(shortcut_hint)
 
-        layout.addWidget(QLabel("Event log"))
+        layout.addWidget(QLabel("运行 / 采集日志（含录制校验结果）"))
         self.feedback = QPlainTextEdit()
         self.feedback.setReadOnly(True)
+        self.feedback.setMinimumHeight(200)
         self.feedback.setMaximumBlockCount(200)
-        self.feedback.setPlaceholderText("Backend messages will appear here.")
-        layout.addWidget(self.feedback, stretch=1)
+        feedback_font = self.feedback.font()
+        feedback_font.setPointSize(12)
+        self.feedback.setFont(feedback_font)
+        self.feedback.setPlaceholderText("采集启动、录制完成及校验结果会显示在这里。")
+        layout.addWidget(self.feedback, stretch=2)
 
-        self.setCentralWidget(root)
-        self.connection_indicator = QLabel()
-        self.connection_indicator.setContentsMargins(4, 0, 4, 0)
-        self.statusBar().addPermanentWidget(self.connection_indicator)
-        self.resize(980, 900)
+        scroll_area = QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.NoFrame)
+        scroll_area.setWidget(root)
+        self.setCentralWidget(scroll_area)
+        self.statusBar().setSizeGripEnabled(True)
+        self.resize(1360, 920)
 
     def _confirm_capture_home(self, side: str) -> None:
         """Confirm before overwriting one arm's persisted Home pose."""
@@ -722,17 +866,29 @@ class OperatorWindow(QMainWindow):
     def _set_connection_state(self, state: str, detail: str = "") -> None:
         self.connection_state = state
         if state == "connected":
-            text = f"CONNECTED  {self.host}:{self.port}"
-            style = "color: #248a3d; font-weight: bold;"
+            text = f"● CONNECTED · 控制端已连接  {self.host}:{self.port}"
+            style = (
+                "background: #174d3c; color: #91e5b7; border: 1px solid #297257; "
+                "border-radius: 12px; padding: 8px 14px; font-weight: bold;"
+            )
         elif state == "syncing":
-            text = f"SYNCING  {self.host}:{self.port}"
-            style = "color: #9a6b00; font-weight: bold;"
+            text = f"● SYNCING · 正在同步状态  {self.host}:{self.port}"
+            style = (
+                "background: #57461e; color: #ffe19a; border: 1px solid #836c34; "
+                "border-radius: 12px; padding: 8px 14px; font-weight: bold;"
+            )
         elif state == "connecting":
-            text = f"CONNECTING  {self.host}:{self.port}"
-            style = "color: #9a6b00; font-weight: bold;"
+            text = f"● CONNECTING · 正在连接控制端  {self.host}:{self.port}"
+            style = (
+                "background: #57461e; color: #ffe19a; border: 1px solid #836c34; "
+                "border-radius: 12px; padding: 8px 14px; font-weight: bold;"
+            )
         else:
-            text = f"DISCONNECTED  {self.host}:{self.port}"
-            style = "color: #b02020; font-weight: bold;"
+            text = f"DISCONNECTED · 控制端未连接  {self.host}:{self.port}"
+            style = (
+                "background: #542d32; color: #ffb5b5; border: 1px solid #824349; "
+                "border-radius: 12px; padding: 8px 14px; font-weight: bold;"
+            )
         self.connection_indicator.setText(text)
         self.connection_indicator.setStyleSheet(style)
         self.statusBar().showMessage(detail if state == "disconnected" else "")
@@ -744,7 +900,7 @@ class OperatorWindow(QMainWindow):
             if not ready:
                 button.blockSignals(True)
                 button.setChecked(False)
-                button.setText("Start arm")
+                button.setText("启动机械臂")
                 button.blockSignals(False)
         for side, button in self.arm_hold_buttons.items():
             button.setEnabled(ready)
@@ -752,7 +908,7 @@ class OperatorWindow(QMainWindow):
                 button.blockSignals(True)
                 button.setChecked(False)
                 key_hint = ARM_HOLD_KEY_HINTS[side]
-                button.setText(f"Hold arm ({key_hint})")
+                button.setText(f"保持机械臂（{key_hint}）")
                 button.blockSignals(False)
         for button in getattr(self, "capture_home_buttons", {}).values():
             button.setEnabled(ready)
@@ -761,7 +917,7 @@ class OperatorWindow(QMainWindow):
             if not ready:
                 button.blockSignals(True)
                 button.setChecked(False)
-                button.setText("Start hand")
+                button.setText("启动灵巧手")
                 button.blockSignals(False)
         self.connect_action.setEnabled(state != "connected")
         if self.task_selector is not None:
@@ -799,7 +955,7 @@ class OperatorWindow(QMainWindow):
             self.host, self.port = dialog.endpoint()
             self.settings.setValue("host", self.host)
             self.settings.setValue("port", self.port)
-            self.setWindowTitle(f"Teleop operator - {self.host}:{self.port}")
+            self.setWindowTitle(f"双臂遥操作台 - {self.host}:{self.port}")
             self._connect()
         elif self.connection_state == "disconnected":
             self.reconnect_timer.start()
@@ -876,11 +1032,18 @@ class OperatorWindow(QMainWindow):
         self.collection_poll_timer.stop()
         self.collection_pending.clear()
         self.collection_buffer = b""
-        self.collection_status_label.setText("OFFLINE — 请启动采集终端")
+        self.collection_status_label.setText("离线 · 请启动采集终端")
         self.collection_status_label.setStyleSheet(
-            "color: #777; font-weight: bold;"
+            "color: #777; font-weight: bold; font-size: 15px;"
         )
-        self.collection_record_button.setText("开始录制 (L)")
+        for key, label in self.telemetry_labels.items():
+            label.setText(f"{self.telemetry_titles[key]}：离线")
+            self.telemetry_details[key].clear()
+            label.setStyleSheet("color: #c62828; font-size: 13px; padding: 3px;")
+            self.telemetry_lamps[key].setStyleSheet(
+                "color: #c62828; font-size: 12px;"
+            )
+        self.collection_record_button.setText("开始录制（L）")
         self.collection_record_button.setEnabled(False)
         self.collection_milestone_button.setEnabled(False)
         self.collection_discard_button.setEnabled(False)
@@ -962,10 +1125,43 @@ class OperatorWindow(QMainWindow):
         if self.collection_milestone_button.isEnabled():
             self._send_collection("mark_milestone")
 
+    def _choose_collection_directory(self) -> None:
+        if self.collection_state in {"RECORDING", "STOPPING", "VALIDATING"}:
+            QMessageBox.information(self, "录制中", "录制和校验期间不能更改保存位置。")
+            return
+        status = self.collection_status
+        host_root = str(status.get("data_root") or "")
+        current = str(status.get("host_output_dir") or host_root)
+        if not host_root or not current:
+            QMessageBox.warning(self, "采集器未就绪", "等待采集器提供保存目录信息。")
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "选择保存位置", current)
+        if not chosen:
+            return
+        target = Path(chosen).resolve()
+        allowed = [Path(root).resolve() for root in status.get("host_data_roots", [])]
+        if not any(target == root or root in target.parents for root in allowed):
+            QMessageBox.warning(self, "位置不可用", "当前容器只挂载了所选数据根目录及其子目录。")
+            return
+        if not os.access(target, os.W_OK):
+            QMessageBox.warning(self, "位置不可写", f"无法写入：{target}")
+            return
+        self.collection_path_button.setEnabled(False)
+        self._send_collection("set_output_dir", {"host_path": str(target)})
+
     def _poll_collection_status(self) -> None:
         if self.collection_pending:
             return
         self._send_collection("status")
+
+    def _append_collection_feedback(self, message: str) -> None:
+        self._collection_feedback_lines.append(message)
+        self._collection_feedback_lines = self._collection_feedback_lines[-100:]
+        lines = self._backend_feedback_lines + self._collection_feedback_lines
+        self.feedback.setPlainText("\n".join(lines))
+        self.feedback.verticalScrollBar().setValue(
+            self.feedback.verticalScrollBar().maximum()
+        )
 
     def _read_collection_responses(self) -> None:
         self.collection_buffer += bytes(self.collection_socket.readAll())
@@ -977,7 +1173,7 @@ class OperatorWindow(QMainWindow):
                 continue
             command = self.collection_pending.pop(response.get("id"), "")
             if not response.get("ok"):
-                self.feedback.appendPlainText(
+                self._append_collection_feedback(
                     f"[collection:{command}] rejected: {response.get('error')}"
                 )
                 if command == "rate_quality" and self.quality_dialog is not None:
@@ -989,22 +1185,105 @@ class OperatorWindow(QMainWindow):
                 self._poll_collection_status()
                 continue
             self._apply_collection_status(response.get("result", {}))
+            if command == "set_output_dir":
+                selected = str((response.get("result") or {}).get("host_output_dir") or "")
+                if selected:
+                    self.settings.setValue("collection_data_root", selected)
+                    settings_path = os.environ.get("LOCAL_DUAL_DATA_ROOT_SETTINGS")
+                    if settings_path:
+                        Path(settings_path).parent.mkdir(parents=True, exist_ok=True)
+                        Path(settings_path).write_text(selected + "\n", encoding="utf-8")
             if command in {"rate_quality", "discard"}:
                 result = response.get("result", {})
                 if result.get("quality"):
-                    self.feedback.appendPlainText(
+                    self._append_collection_feedback(
                         f"[collection] {result.get('last_episode')} 已归类为“{result['quality']}”"
                     )
+            if command == "start":
+                result = response.get("result", {})
+                self._append_collection_feedback(
+                    f"[collection] 已开始录制：{result.get('current_episode') or '新 episode'}"
+                )
+            if command == "stop":
+                result = response.get("result", {})
+                episode = result.get("last_episode") or "当前 episode"
+                failures = list(result.get("failures") or [])
+                warnings = len(result.get("boundary_warnings") or []) + len(
+                    result.get("transport_warnings") or []
+                )
+                if result.get("finalized") and not failures:
+                    warning_note = f"（另有 {warnings} 条警告）" if warnings else ""
+                    self._append_collection_feedback(
+                        f"[collection] 录制完成并通过自动校验：{episode}{warning_note}"
+                    )
+                    if result.get("quality_pending"):
+                        self._append_collection_feedback(
+                            "[collection] 数据已保存，等待选择数据质量。"
+                        )
+                else:
+                    state = str(result.get("state") or "UNKNOWN").upper()
+                    self._append_collection_feedback(
+                        f"[collection] 录制结束，但未通过自动校验：{episode}（{state}）"
+                    )
+                    for failure in failures[:5]:
+                        self._append_collection_feedback(f"  - {failure}")
+                    if len(failures) > 5:
+                        self._append_collection_feedback(
+                            f"  - 还有 {len(failures) - 5} 条失败详情，请查看采集文件的校验报告。"
+                        )
             if command == "mark_milestone":
                 markers = response.get("result", {}).get("milestones") or []
                 if markers:
-                    self.feedback.appendPlainText(
+                    self._append_collection_feedback(
                         f"[collection] 已保存 {markers[-1]['id']}，继续录制"
                     )
 
     def _apply_collection_status(self, status: dict) -> None:
         self.collection_status = dict(status)
         state = str(status.get("state") or "UNKNOWN").upper()
+        telemetry = status.get("ui_telemetry") or {}
+        if status.get("host_output_dir"):
+            self.collection_path_label.setText(f"保存位置：{status['host_output_dir']}")
+        self.collection_path_button.setEnabled(
+            not status.get("active") and state not in {"STOPPING", "VALIDATING"}
+        )
+        for key, label in self.telemetry_labels.items():
+            item = telemetry.get(key) or {}
+            if not item.get("online"):
+                label.setText(f"{self.telemetry_titles[key]}：离线")
+                self.telemetry_details[key].clear()
+                label.setStyleSheet(
+                    "color: #c62828; font-size: 13px; padding: 3px;"
+                )
+                self.telemetry_lamps[key].setStyleSheet(
+                    "color: #c62828; font-size: 12px;"
+                )
+                continue
+            rate = item.get("rate_hz")
+            detail = f"{float(rate):.1f} Hz" if rate is not None else "频率统计中"
+            if key.endswith("_arm") and item.get("positions"):
+                names = item.get("names") or []
+                positions = item["positions"]
+                by_name = dict(zip(names, positions))
+                side = key.split("_", 1)[0]
+                ordered = [next((value for name, value in by_name.items()
+                                 if name in (f"{side}_fr3_joint{i}", f"{side}_fr3v2_joint{i}")), None)
+                           for i in range(1, 8)]
+                angles = "、".join("--" if value is None else f"{float(value)*57.2958:.1f}°"
+                                   for value in ordered)
+                self.telemetry_details[key].setText(f"关节角度：{angles}")
+            else:
+                self.telemetry_details[key].clear()
+            if key == "right_hand" and item.get("positions"):
+                width_m = sum(float(value) for value in item["positions"][:2])
+                detail += f" · 开口 {width_m*1000:.1f} mm"
+            label.setText(f"{self.telemetry_titles[key]}：在线 · {detail}")
+            label.setStyleSheet(
+                "color: #2e7d32; font-size: 13px; padding: 3px;"
+            )
+            self.telemetry_lamps[key].setStyleSheet(
+                "color: #2e7d32; font-size: 12px;"
+            )
         self.collection_state = state
         episode = status.get("current_episode") or status.get("last_episode") or "-"
         elapsed = status.get("elapsed_sec")
@@ -1028,18 +1307,18 @@ class OperatorWindow(QMainWindow):
             detail += f" · {warnings} warning(s)"
         self.collection_status_label.setText(f"{state}{detail}")
         if state == "RECORDING":
-            style = "color: #c22525; font-weight: bold;"
+            style = "color: #c22525; font-weight: bold; font-size: 15px;"
         elif state in {"READY", "FINALIZED"}:
-            style = "color: #248a3d; font-weight: bold;"
+            style = "color: #248a3d; font-weight: bold; font-size: 15px;"
         elif state in {"INCOMPLETE", "INTERRUPTED", "DISCARDED"}:
-            style = "color: #a35b00; font-weight: bold;"
+            style = "color: #a35b00; font-weight: bold; font-size: 15px;"
         else:
-            style = "color: #777; font-weight: bold;"
+            style = "color: #777; font-weight: bold; font-size: 15px;"
         self.collection_status_label.setStyleSheet(style)
         can_start = bool(status.get("can_start"))
         can_stop = bool(status.get("can_stop"))
         self.collection_record_button.setText(
-            "停止并校验 (L)" if can_stop else "开始录制 (L)"
+            "停止并检查（L）" if can_stop else "开始录制（L）"
         )
         self.collection_record_button.setEnabled(
             can_stop or (can_start and not status.get("quality_pending"))
@@ -1094,9 +1373,9 @@ class OperatorWindow(QMainWindow):
             button.blockSignals(True)
             button.setChecked(engaged)
             button.setText(
-                "Arm running"
+                "机械臂运行中"
                 if engaged
-                else "Start arm"
+                else "启动机械臂"
             )
             button.setEnabled(not bool(arm_hold.get(side)))
             button.blockSignals(False)
@@ -1106,9 +1385,9 @@ class OperatorWindow(QMainWindow):
             button.blockSignals(True)
             button.setChecked(held)
             button.setText(
-                f"Release Hold ({key_hint})"
+                f"解除保持（{key_hint}）"
                 if held
-                else f"Hold arm ({key_hint})"
+                else f"保持机械臂（{key_hint}）"
             )
             button.blockSignals(False)
         hand_active = status.get("hand_active", {})
@@ -1117,9 +1396,9 @@ class OperatorWindow(QMainWindow):
             button.blockSignals(True)
             button.setChecked(engaged)
             if side == "right" and self.local_right_franka_hand:
-                button.setText("Franka Hand active" if engaged else "Start Franka Hand")
+                button.setText("Franka Hand 已启动" if engaged else "启动 Franka Hand")
             else:
-                button.setText("Hand running" if engaged else "Start hand")
+                button.setText("灵巧手运行中" if engaged else "启动灵巧手")
             button.blockSignals(False)
         for side, button in self.capture_home_buttons.items():
             button.setEnabled(
@@ -1136,8 +1415,10 @@ class OperatorWindow(QMainWindow):
         feedback = status.get("feedback", [])
         # Re-render the ring wholesale: the server caps it at 50 lines, so
         # replacing the text is the simplest correct display.
-        if feedback and self.feedback.toPlainText().splitlines() != feedback:
-            self.feedback.setPlainText("\n".join(feedback))
+        if feedback and self._backend_feedback_lines != feedback:
+            self._backend_feedback_lines = list(feedback)
+            lines = self._backend_feedback_lines + self._collection_feedback_lines
+            self.feedback.setPlainText("\n".join(lines))
             self.feedback.verticalScrollBar().setValue(
                 self.feedback.verticalScrollBar().maximum()
             )
