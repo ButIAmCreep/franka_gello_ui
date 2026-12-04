@@ -1,0 +1,21 @@
+# Copy to franka-hand.yaml only after checking the Desk and vendor limits.
+# The action bridge refuses to start unless every verification flag is true.
+gello:
+  right:
+    direction_and_zero_verified: false
+    hand_input_verified: false
+    gripper_endpoints:
+      open_raw_ticks: REPLACE_AFTER_REPEATED_CALIBRATION
+      closed_raw_ticks: REPLACE_AFTER_REPEATED_CALIBRATION
+      motor_id: 8
+      verified_for_motion: false
+right_gripper:
+  model: franka_hand
+  control_verified: false
+  telemetry_verified: false
+  max_width_m: REPLACE_FROM_VERIFIED_HARDWARE_LIMITS
+  max_speed_m_s: REPLACE_FROM_VERIFIED_HARDWARE_LIMITS
+  source_timeout_s: 0.25
+  state_timeout_s: 0.25
+  max_initial_delta_m: 0.08
+  joint_names: [REPLACE_RIGHT_FINGER_JOINT_1, REPLACE_RIGHT_FINGER_JOINT_2]

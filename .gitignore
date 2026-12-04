@@ -1,4 +1,23 @@
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
 .venv/
+.ros/
+build/
+install/
+log/
+Log/
+/log.txt
+docker/.env
+data/
+data_collection/config/cameras.yaml
+
+# Local device identities and calibration are machine-specific.
+/config/local_dual/devices.yaml
+/config/local_dual/left-baseline/
+/config/local_dual/right-proposed.yaml
+/config/local_dual/gello-runtime.yaml
+/config/local_dual/workcell-dual.yaml
+/config/local_dual/franka-hand.yaml
+/config/local_dual/hand.secret
