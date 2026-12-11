@@ -1,5 +1,7 @@
 import importlib.util
 import math
+import threading
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -126,7 +128,7 @@ def test_write_targets_round_trips_atomically(tmp_path: Path) -> None:
     assert not tuple(tmp_path.glob(".initial_pose.*.tmp"))
 
 
-def test_operator_pose_store_seeds_three_homes_and_requires_ready_capture(
+def test_operator_pose_store_uses_single_ice_cream_pose(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "operator_gui" / "poses.yaml"
@@ -137,18 +139,59 @@ def test_operator_pose_store_seeds_three_homes_and_requires_ready_capture(
 
     tasks, ready = RESET.load_operator_poses(path, legacy)
 
-    assert set(tasks) == {"powder_weighing", "assembly", "bean_picking"}
-    assert tasks["powder_weighing"] == legacy
-    assert tasks["assembly"] == {"left": None, "right": None}
-    assert tasks["bean_picking"] == {"left": None, "right": None}
+    assert set(tasks) == {"ice_cream"}
+    assert tasks["ice_cream"] == legacy
     assert ready is None
     assert path.exists()
 
     recorded_ready = {"left": [0.2] * 7, "right": [-0.2] * 7}
     RESET.write_operator_poses(path, tasks, recorded_ready)
     loaded_tasks, loaded_ready = RESET.load_operator_poses(path, legacy)
-    assert loaded_tasks == tasks
+    assert loaded_tasks["ice_cream"] == recorded_ready
     assert loaded_ready == recorded_ready
+
+
+def test_old_pose_file_uses_ready_as_single_ice_cream_position(tmp_path: Path) -> None:
+    path = tmp_path / "poses.yaml"
+    expected = {"left": [0.2] * 7, "right": [-0.2] * 7}
+    old_home = {"left": [0.1] * 7, "right": [-0.1] * 7}
+    path.write_text(yaml.safe_dump({
+        "version": 1,
+        "tasks": {"powder_weighing": {"home": {s: RESET._pose_entry(s, old_home[s]) for s in RESET.SIDES}}},
+        "ready": {s: RESET._pose_entry(s, expected[s]) for s in RESET.SIDES},
+    }))
+    tasks, ready = RESET.load_operator_poses(path, old_home)
+    assert ready == expected
+    assert tasks == {"ice_cream": expected}
+
+
+def test_capture_ready_synchronizes_home(tmp_path: Path) -> None:
+    states = {"left": [0.3] * 7, "right": [-0.3] * 7}
+    node = SimpleNamespace(lock=threading.Lock(), states=states,
+        _wait_for_fresh_states=lambda _sides: None,
+        task_targets={"ice_cream": {"left": [0.1] * 7, "right": [-0.1] * 7}},
+        ready_target=None, operator_config_path=str(tmp_path / "poses.yaml"))
+    response = SimpleNamespace(success=False, message="")
+    RESET.InitialPoseReset._capture_ready(node, None, response)
+    assert response.success
+    assert node.ready_target == states == node.task_targets["ice_cream"]
+    saved = yaml.safe_load((tmp_path / "poses.yaml").read_text())
+    assert saved["tasks"]["ice_cream"]["home"] == saved["ready"]
+
+
+def test_capture_home_synchronizes_selected_ready_side(tmp_path: Path) -> None:
+    states = {"left": [0.3] * 7, "right": [-0.3] * 7}
+    old = {"left": [0.1] * 7, "right": [-0.1] * 7}
+    node = SimpleNamespace(lock=threading.Lock(), states=states,
+        _wait_for_fresh_states=lambda _sides: None,
+        task_targets={"ice_cream": {side: list(old[side]) for side in RESET.SIDES}},
+        ready_target={side: list(old[side]) for side in RESET.SIDES},
+        operator_config_path=str(tmp_path / "poses.yaml"))
+    response = SimpleNamespace(success=False, message="")
+    RESET.InitialPoseReset._capture_task_home(node, None, response, "ice_cream", "left")
+    assert response.success
+    assert node.ready_target == {"left": states["left"], "right": old["right"]}
+    assert node.ready_target == node.task_targets["ice_cream"]
 
 
 def test_load_absolute_trajectory_validates_task_and_dual_arm_shape(

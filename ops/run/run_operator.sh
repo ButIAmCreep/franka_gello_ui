@@ -6,7 +6,11 @@ CONTROL_HOST="${TELEOP_CONTROL_HOST:-127.0.0.1}"
 CONTROL_PORT="${TELEOP_CONTROL_PORT:-5590}"
 COLLECTION_CONTROL_HOST="${COLLECTION_CONTROL_HOST:-127.0.0.1}"
 COLLECTION_CONTROL_PORT="${COLLECTION_CONTROL_PORT:-5592}"
-CONDA_BASE="$(conda info --base)"
+if [[ "${CONDA_EXE:-}" == */bin/conda && -x "${CONDA_EXE%/bin/conda}/bin/python" ]]; then
+  CONDA_BASE="${CONDA_EXE%/bin/conda}"
+else
+  CONDA_BASE="$(conda info --base)"
+fi
 backend_pid=""
 gui_pid=""
 

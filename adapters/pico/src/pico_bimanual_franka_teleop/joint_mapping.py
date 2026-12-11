@@ -19,6 +19,7 @@ class RelativeJointMapper:
         max_target_velocity: float | None = None,
         nominal_dt: float = 0.01,
         joint_limit_margin: float | np.ndarray = 0.0,
+        smoothing_time_constant: float = 0.0,
     ) -> None:
         hard_lower_limits = np.asarray(lower_limits, dtype=float)
         hard_upper_limits = np.asarray(upper_limits, dtype=float)
@@ -80,6 +81,9 @@ class RelativeJointMapper:
         self.max_target_velocity = (
             None if max_target_velocity is None else float(max_target_velocity)
         )
+        if not np.isfinite(smoothing_time_constant) or smoothing_time_constant < 0:
+            raise ValueError("smoothing_time_constant must be finite and nonnegative")
+        self.smoothing_time_constant = float(smoothing_time_constant)
         self.nominal_dt = float(nominal_dt)
         self.active = False
         self._leader_anchor: np.ndarray | None = None
@@ -136,6 +140,11 @@ class RelativeJointMapper:
             effective_lower_limits,
             effective_upper_limits,
         )
+        elapsed = max(0.0, moment - self._last_update)
+        if self.smoothing_time_constant > 0:
+            alpha = -np.expm1(-elapsed / self.smoothing_time_constant)
+            desired = self._last_target + alpha * (desired - self._last_target)
+            desired = np.clip(desired, effective_lower_limits, effective_upper_limits)
         if self.max_target_velocity is None:
             target = desired
         else:

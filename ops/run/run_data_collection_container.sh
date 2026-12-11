@@ -131,19 +131,12 @@ if [[ "$COLLECTION_START_HAND_TELEMETRY" == "false" ]]; then
     "/devices/orbbec_head/cameras/head/depth/image_raw/compressedDepth|sensor_msgs/msg/CompressedImage"
   )
 fi
-camera_ready_deadline=$((SECONDS + camera_ready_timeout))
-for entry in "${camera_ready_topics[@]}"; do
-  topic="${entry%%|*}"
-  type="${entry#*|}"
-  remaining=$((camera_ready_deadline - SECONDS))
-  if ((remaining <= 0)) || ! timeout --foreground "${remaining}s" \
-      ros2 topic echo --no-daemon "$topic" "$type" --once \
-      --qos-reliability best_effort >/dev/null 2>&1; then
-    echo "Required camera stream did not produce a frame before timeout: $topic" >&2
-    exit 1
-  fi
-  echo "[PASS] camera stream ready: $topic"
-done
+echo "[启动] 并行等待相机图像和标定数据（最长 ${camera_ready_timeout} 秒）"
+if ! python3 -m teleop_data_collector.camera_readiness \
+    --timeout "$camera_ready_timeout" "${camera_ready_topics[@]}"; then
+  echo "相机数据未全部就绪，采集器未启动。" >&2
+  exit 1
+fi
 
 setsid ros2 run teleop_data_collector rosbag_data_collector --ros-args \
   --params-file "$COLLECTION_RECORD_CONFIG" \

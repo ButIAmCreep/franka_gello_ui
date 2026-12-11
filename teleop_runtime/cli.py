@@ -15,11 +15,9 @@ if str(REPO_ROOT) not in sys.path:
 
 import subprocess
 from pico_bimanual_franka_teleop.config import load_config
-from pico_bimanual_franka_teleop.hand_worker import HandWorker
 from pico_bimanual_franka_teleop.hardware import DualFr3HardwareTeleop
 from pico_bimanual_franka_teleop.preset_ik_client import invoke_preset_ik
 from pico_bimanual_franka_teleop.relative_action import load_preset_actions
-from pico_bimanual_franka_teleop.xr_input import PicoSession, create_pico_input
 from operator_tasks import DEFAULT_OPERATOR_TASK, require_operator_task
 from operator_hand_poses import HandHomeStore
 
@@ -102,13 +100,7 @@ def main() -> None:
     parser.add_argument(
         "--arm-source",
         required=True,
-        choices=(
-            "gello",
-            "controllers",
-            "motion-trackers",
-            "hand-roots",
-            "vive-trackers",
-        ),
+        choices=("gello",),
     )
     parser.add_argument(
         "--gello-config",
@@ -141,11 +133,6 @@ def main() -> None:
         default=os.environ.get("TELEOP_DATA_ROOT", str(REPO_ROOT / "data")),
         help="host TELEOP_DATA_ROOT containing arm_ui/actions",
     )
-    parser.add_argument(
-        "--vive-config",
-        default=None,
-        help="VIVE Tracker configuration; required with --arm-source vive-trackers",
-    )
     parser.add_argument("--control-host", default="127.0.0.1")
     parser.add_argument(
         "--control-port",
@@ -167,120 +154,8 @@ def main() -> None:
     parser.add_argument(
         "--hand-source",
         default="none",
-        choices=("none", "pico", "manus", "wuji"),
+        choices=("none",),
         help="hand source integrated into this operator process (default: none)",
-    )
-    parser.add_argument(
-        "--hand-debug-log",
-        default=None,
-        help="write live canonical landmarks, emitted hand joints, and thumb "
-        "fidelity metrics to JSONL (requires a hand source)",
-    )
-    parser.add_argument(
-        "--record-left-dataset",
-        type=Path,
-        default=None,
-        metavar="EPISODE.npz",
-        help=(
-            "record measured left FR3 joints, left Wuji Hand 2 joints, and "
-            "left link8 pose into one synchronized NPZ episode"
-        ),
-    )
-    parser.add_argument("--hand-host", default="127.0.0.1")
-    parser.add_argument(
-        "--hand-port",
-        type=int,
-        default=5570,
-        help="where linker_hand_bridge listens (default: 5570)",
-    )
-    parser.add_argument(
-        "--hand-rate",
-        type=float,
-        default=30.0,
-        help="hand commands per second per side; the vendor driver drops "
-        "commands above about 100 Hz (default: 30)",
-    )
-    parser.add_argument(
-        "--hand-telemetry-host",
-        default="127.0.0.1",
-        help="one-way read-only Wuji telemetry destination (default: 127.0.0.1)",
-    )
-    parser.add_argument(
-        "--hand-telemetry-port",
-        type=int,
-        default=5602,
-        help="one-way read-only Wuji telemetry UDP port (default: 5602)",
-    )
-    parser.add_argument(
-        "--disable-hand-telemetry",
-        action="store_true",
-        help="disable the read-only UDP telemetry exporter",
-    )
-    parser.add_argument(
-        "--left-hand-model",
-        default=None,
-        help=(
-            "legacy combined hand/method name; defaults to g20 for PICO and "
-            "o30i+sharpa for MANUS. For MANUS use o30i_casadi (or omit) for "
-            "dual O30i; plain o30i selects the right-only landmark path"
-        ),
-    )
-    parser.add_argument(
-        "--right-hand-model",
-        default=None,
-        help=(
-            "legacy combined hand/method name; defaults to g20 for PICO and "
-            "o30i+sharpa for MANUS"
-        ),
-    )
-    parser.add_argument(
-        "--right-hand-strategy-config",
-        type=Path,
-        default=None,
-        help=(
-            "enable the powderweighing right-hand MANUS strategy using this "
-            "pose/trigger JSON; the left hand remains on its configured method"
-        ),
-    )
-    parser.add_argument(
-        "--wuji-hand-strategy-config",
-        type=Path,
-        default=None,
-        help=(
-            "enable an optional MANUS-to-saved-pose Wuji strategy using this "
-            "task policy JSON"
-        ),
-    )
-    parser.add_argument(
-        "--wuji-sides",
-        choices=("left", "right", "both"),
-        default="both",
-        help="Wuji hardware sides to drive (only with --hand-source wuji)",
-    )
-    for side in ("left", "right"):
-        parser.add_argument(
-            f"--wuji-{side}-model",
-            choices=("wuji_hand", "wuji_hand_2"),
-            default="wuji_hand_2",
-            help=f"physical {side} Wuji hand model",
-        )
-        parser.add_argument(
-            f"--wuji-{side}-address",
-            default="",
-            help=f"{side} Wuji Hand 2 SDK address (IP:PORT)",
-        )
-        parser.add_argument(
-            f"--wuji-{side}-serial",
-            default="",
-            help=f"{side} original Wuji Hand USB serial",
-        )
-    parser.add_argument("--wuji-kp", type=float, default=8.0)
-    parser.add_argument("--wuji-kd", type=float, default=0.1)
-    parser.add_argument(
-        "--wuji-current-limit",
-        type=float,
-        default=1.0,
-        help="Wuji Hand 2 per-joint current limit in amps",
     )
     args = parser.parse_args()
     if args.local_right_gripper_read_only and args.arm_source != "gello":
@@ -294,64 +169,6 @@ def main() -> None:
     preset_actions = load_preset_actions(
         args.preset_config, args.preset_data_root
     )
-    if args.hand_debug_log and args.hand_source == "none":
-        parser.error("--hand-debug-log requires a hand source")
-    if not 0 < args.hand_telemetry_port < 65536:
-        parser.error("--hand-telemetry-port must be in 1..65535")
-    if args.arm_source == "vive-trackers" and not args.vive_config:
-        parser.error("--arm-source vive-trackers requires --vive-config")
-    if args.arm_source != "vive-trackers" and args.vive_config:
-        parser.error("--vive-config is only valid with --arm-source vive-trackers")
-    if args.right_hand_strategy_config and args.hand_source != "manus":
-        parser.error(
-            "--right-hand-strategy-config requires --hand-source manus"
-        )
-    if args.wuji_hand_strategy_config and args.hand_source != "wuji":
-        parser.error(
-            "--wuji-hand-strategy-config requires --hand-source wuji"
-        )
-    if args.hand_source != "wuji" and any(
-        (
-            args.wuji_left_address,
-            args.wuji_right_address,
-            args.wuji_left_serial,
-            args.wuji_right_serial,
-        )
-    ):
-        parser.error("--wuji-*-address/serial requires --hand-source wuji")
-    if args.hand_source == "wuji":
-        selected_wuji_sides = (
-            ("left", "right")
-            if args.wuji_sides == "both"
-            else (args.wuji_sides,)
-        )
-        for side in selected_wuji_sides:
-            model = getattr(args, f"wuji_{side}_model")
-            address = getattr(args, f"wuji_{side}_address")
-            if model == "wuji_hand_2" and not address:
-                parser.error(
-                    f"--wuji-{side}-address IP:PORT is required for "
-                    "wuji_hand_2"
-                )
-        if args.wuji_kp < 0.0 or args.wuji_kd < 0.0:
-            parser.error("--wuji-kp and --wuji-kd must not be negative")
-        if args.wuji_current_limit <= 0.0:
-            parser.error("--wuji-current-limit must be positive")
-    if args.record_left_dataset is not None:
-        if args.hand_source != "wuji":
-            parser.error("--record-left-dataset requires --hand-source wuji")
-        if args.wuji_sides == "right":
-            parser.error("--record-left-dataset requires the left Wuji side")
-        if args.wuji_left_model != "wuji_hand_2":
-            parser.error("--record-left-dataset requires left Wuji Hand 2")
-
-    if args.hand_source == "pico" and args.arm_source == "controllers":
-        parser.error(
-            "--hand-source pico cannot be combined with --arm-source "
-            "controllers: holding a controller occupies the operator's "
-            "hand, so the optical skeleton cannot describe a grasp"
-        )
-
     debug_logger = None
     if args.debug_log:
         from pico_bimanual_franka_teleop.debug_log import FollowDebugLogger
@@ -374,225 +191,24 @@ def main() -> None:
         "- connect the GUI (apps/operator_gui) to engage"
     )
 
-    pico_session = None
     arm_source = None
     hands = None
-    dataset_recorder = None
     local_gripper_sender = None
     try:
-        # Wuji SDK connection can hold the Python interpreter for multiple
-        # seconds while it negotiates the network device.  Start its pipeline
-        # before the deadline-monitored GELLO reader; otherwise healthy GELLO
-        # buses can trip their fail-closed heartbeat during Wuji startup and
-        # remain terminally stale for the entire session.
-        defer_gello_until_hands = (
-            args.arm_source == "gello" and args.hand_source == "wuji"
+        from adapters.gello import DualGelloJointInput, load_gello_config
+
+        gello_config = load_gello_config(args.gello_config)
+        arm_source = DualGelloJointInput(
+            gello_config, ui,
+            read_right_gripper=args.local_right_gripper_read_only,
+            right_motion_verified=(gello_config.right.motion_verified
+                                   if args.local_right_gripper_read_only else None),
         )
-        if args.arm_source == "gello":
-            if not defer_gello_until_hands:
-                from adapters.gello import DualGelloJointInput, load_gello_config
-
-                gello_config = load_gello_config(args.gello_config)
-                arm_source = DualGelloJointInput(
-                    gello_config,
-                    ui,
-                    read_right_gripper=args.local_right_gripper_read_only,
-                    right_motion_verified=(gello_config.right.motion_verified
-                                           if args.local_right_gripper_read_only else None),
-                )
-        elif args.arm_source == "vive-trackers":
-            from vive_tracker_teleop import ViveTrackerInput, load_vive_config
-
-            arm_source = ViveTrackerInput(
-                load_vive_config(args.vive_config),
-                ui,
-            )
-        else:
-            pico_session = PicoSession()
-            arm_source = create_pico_input(
-                config.input,
-                args.arm_source,
-                keyboard=ui,
-                xrt_client=pico_session.client,
-            )
-        hand_pipeline = None
-        if args.hand_source == "pico":
-            if pico_session is None:
-                pico_session = PicoSession()
-            assert pico_session.client is not None
-            from pico_bimanual_franka_teleop.hand_teleop import HandPipeline
-
-            sides = ("left", "right")
-            hand_pipeline = HandPipeline(
-                pico_session.client,
-                assets_root=REPO_ROOT / "assets",
-                host=args.hand_host,
-                port=args.hand_port,
-                rate=args.hand_rate,
-                sides=sides,
-                models={
-                    side: (getattr(args, f"{side}_hand_model") or "g20")
-                    for side in sides
-                },
-                debug_log=args.hand_debug_log,
-            )
-        elif args.hand_source == "manus":
-            from manus_teleop import ManusHandPipeline
-            from manus_teleop.pipeline import (
-                DEFAULT_HANDS,
-                DEFAULT_METHODS,
-                split_legacy_model,
-            )
-
-            task_config = None
-            if args.right_hand_strategy_config is not None:
-                # Task packages are optional and live outside the editable
-                # source adapters, so expose only the repository package root.
-                sys.path.insert(0, str(REPO_ROOT))
-                from tasks.powderweighing.strategy import (
-                    load_config as load_task_config,
-                )
-
-                try:
-                    task_config = load_task_config(
-                        args.right_hand_strategy_config
-                    )
-                except (OSError, KeyError, TypeError, ValueError) as error:
-                    parser.error(
-                        f"invalid right-hand strategy config: {error}"
-                    )
-
-            # Dual O30i + sharpa is the MANUS default. Plain "o30i" still means
-            # the right-only landmark retargeter, so only decode CLI overrides.
-            hands = dict(DEFAULT_HANDS)
-            methods = dict(DEFAULT_METHODS)
-            for side, legacy in (
-                ("left", args.left_hand_model),
-                ("right", args.right_hand_model),
-            ):
-                if legacy is not None:
-                    hands[side], methods[side] = split_legacy_model(legacy)
-
-            hand_pipeline = ManusHandPipeline(
-                host=args.hand_host,
-                port=args.hand_port,
-                rate=args.hand_rate,
-                debug_log=args.hand_debug_log,
-                dynamic_sides=("left", "right"),
-                hands=hands,
-                methods=methods,
-            )
-            if task_config is not None:
-                from tasks.powderweighing.strategy import (
-                    install_on_manus_pipeline,
-                )
-
-                try:
-                    install_on_manus_pipeline(hand_pipeline, task_config)
-                except (TypeError, ValueError):
-                    hand_pipeline.close()
-                    raise
-                print(
-                    "right hand strategy -> powderweighing "
-                    f"({args.right_hand_strategy_config})"
-                )
-        elif args.hand_source == "wuji":
-            sys.path.insert(0, str(REPO_ROOT))
-            from adapters.wuji import WujiHandPipeline
-
-            wuji_task_config = None
-            if args.wuji_hand_strategy_config is not None:
-                from tasks.wuji_pose_switching.strategy import (
-                    load_config as load_wuji_task_config,
-                )
-
-                try:
-                    wuji_task_config = load_wuji_task_config(
-                        args.wuji_hand_strategy_config
-                    )
-                except (OSError, KeyError, TypeError, ValueError) as error:
-                    parser.error(f"invalid Wuji hand strategy config: {error}")
-
-            sides = selected_wuji_sides
-            models = {
-                side: getattr(args, f"wuji_{side}_model") for side in sides
-            }
-            addresses = {
-                side: getattr(args, f"wuji_{side}_address") for side in sides
-            }
-            serials = {
-                side: getattr(args, f"wuji_{side}_serial") for side in sides
-            }
-            hand_pipeline = WujiHandPipeline(
-                sides=sides,
-                models=models,
-                addresses=addresses,
-                serials=serials,
-                rate=args.hand_rate,
-                kp=args.wuji_kp,
-                kd=args.wuji_kd,
-                current_limit=args.wuji_current_limit,
-                debug_log=args.hand_debug_log,
-            )
-            if wuji_task_config is not None:
-                from tasks.wuji_pose_switching.strategy import (
-                    install_on_wuji_pipeline,
-                )
-
-                try:
-                    install_on_wuji_pipeline(hand_pipeline, wuji_task_config)
-                except (OSError, KeyError, TypeError, ValueError):
-                    hand_pipeline.close()
-                    raise
-                print(
-                    "Wuji hand strategy -> two-stage pose switching "
-                    f"({args.wuji_hand_strategy_config})"
-                )
-        if defer_gello_until_hands:
-            from adapters.gello import DualGelloJointInput, load_gello_config
-
-            gello_config = load_gello_config(args.gello_config)
-            arm_source = DualGelloJointInput(
-                gello_config,
-                ui,
-                read_right_gripper=args.local_right_gripper_read_only,
-                right_motion_verified=(gello_config.right.motion_verified
-                                       if args.local_right_gripper_read_only else None),
-            )
         if args.local_right_gripper_telemetry:
             from teleop_runtime.local_dual.input_sender import InputSender, load_secret_file
             local_gripper_sender = InputSender(arm_source, ui, secret=load_secret_file(args.local_right_gripper_secret))
             local_gripper_sender.start()
             print("right GELLO gripper read-only telemetry -> 127.0.0.1:5603")
-        if hand_pipeline is not None:
-            telemetry_sender = None
-            if args.hand_source == "wuji" and not args.disable_hand_telemetry:
-                from teleop_runtime.hand_telemetry import UdpTelemetrySender
-
-                telemetry_sender = UdpTelemetrySender(
-                    args.hand_telemetry_host,
-                    args.hand_telemetry_port,
-                )
-                print(
-                    "read-only Wuji telemetry -> "
-                    f"udp://{args.hand_telemetry_host}:{args.hand_telemetry_port} "
-                    f"session={telemetry_sender.session_id}"
-                )
-            hands = HandWorker(
-                hand_pipeline,
-                tick_rate=config.host.control_rate,
-                telemetry_sender=telemetry_sender,
-            )
-        if args.record_left_dataset is not None:
-            from apps.left_wuji_dataset_recorder import LeftWujiDatasetRecorder
-
-            dataset_recorder = LeftWujiDatasetRecorder(
-                args.record_left_dataset,
-                hand_joint_names=hand_pipeline.joint_names["left"],
-                control_rate_hz=config.host.control_rate,
-            )
-            print(f"left teleop dataset -> {dataset_recorder.output}")
-
         teleop = DualFr3HardwareTeleop(
             command_host=config.udp.command_host,
             command_port=config.udp.command_port,
@@ -608,7 +224,6 @@ def main() -> None:
             operator=ui,
             hands=hands,
             debug_logger=debug_logger,
-            dataset_recorder=dataset_recorder,
             reset_invoker=invoke_reset,
             capture_home_invoker=invoke_capture_home,
             ready_invoker=invoke_ready,
@@ -628,19 +243,12 @@ def main() -> None:
             pass
     finally:
         try:
-            if dataset_recorder is not None:
-                try:
-                    dataset_recorder.close()
-                except Exception as error:  # noqa: BLE001 - continue safe shutdown
-                    print(f"dataset finalization FAILED: {error}", file=sys.stderr)
             if hands is not None:
                 hands.close()
             if local_gripper_sender is not None:
                 local_gripper_sender.close()
             if arm_source is not None:
                 arm_source.close()
-            if pico_session is not None:
-                pico_session.close()
         finally:
             try:
                 server.close()

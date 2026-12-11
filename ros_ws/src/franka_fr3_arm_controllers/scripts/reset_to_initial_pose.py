@@ -26,11 +26,9 @@ from std_srvs.srv import Trigger
 
 SIDES = ("left", "right")
 TASKS = {
-    "powder_weighing": "粉末称量",
-    "assembly": "装配",
-    "bean_picking": "夹豆",
+    "ice_cream": "挖冰淇淋",
 }
-DEFAULT_TASK = "powder_weighing"
+DEFAULT_TASK = "ice_cream"
 JOINT_COUNT = 7
 STATE_MAX_AGE = 0.5
 RESET_MAX_SPEED = 0.20
@@ -182,18 +180,15 @@ def load_operator_poses(path, legacy_targets):
     if not isinstance(root, dict) or root.get("version") != 1:
         raise ValueError("Invalid operator pose document version")
     configured = root.get("tasks")
-    if not isinstance(configured, dict) or set(configured) != set(TASKS):
-        raise ValueError("Operator pose document must contain all configured tasks")
-    tasks = {}
-    for task in TASKS:
-        entry = configured[task]
-        if not isinstance(entry, dict):
-            raise ValueError(f"Invalid operator task: {task}")
-        tasks[task] = _validate_pose_mapping(
-            entry.get("home"), f"{task} Home", allow_unrecorded=True
-        )
+    if not isinstance(configured, dict):
+        raise ValueError("Operator pose document must contain tasks")
     ready_value = root.get("ready")
     ready = None if ready_value is None else _validate_pose_mapping(ready_value, "Ready")
+    entry = configured.get(DEFAULT_TASK, configured.get("powder_weighing"))
+    if not isinstance(entry, dict):
+        raise ValueError("Missing ice cream Home position")
+    home = _validate_pose_mapping(entry.get("home"), "Home", allow_unrecorded=True)
+    tasks = {DEFAULT_TASK: {side: list(ready[side]) for side in SIDES} if ready is not None else home}
     return tasks, ready
 
 
@@ -682,7 +677,10 @@ class InitialPoseReset(Node):
             return response
         try:
             self._wait_for_fresh_states((side,))
+            if self.ready_target is None:
+                raise ValueError("Record the dual-arm initial position first.")
             self.task_targets[task][side] = list(self.states[side])
+            self.ready_target[side] = list(self.states[side])
             write_operator_poses(
                 self.operator_config_path, self.task_targets, self.ready_target
             )
@@ -709,6 +707,7 @@ class InitialPoseReset(Node):
             self.ready_target = {
                 side: list(self.states[side]) for side in SIDES
             }
+            self.task_targets[DEFAULT_TASK] = {side: list(self.ready_target[side]) for side in SIDES}
             write_operator_poses(
                 self.operator_config_path, self.task_targets, self.ready_target
             )

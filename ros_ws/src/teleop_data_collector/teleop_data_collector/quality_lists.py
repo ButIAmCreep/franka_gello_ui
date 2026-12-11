@@ -7,11 +7,60 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 
 DEFAULT_QUALITY_DIR = Path("/home/user/franka_teleop_data/数据分类")
 QUALITY_LABELS = ("优等", "一般", "报错", "放弃")
+QUALITY_FILES = {"优等": "A", "一般": "B", "报错": "C", "放弃": "C"}
+
+
+def migrate_quality_lists(directory: Path) -> None:
+    """Convert legacy lists under the caller's quality lock, preserving backups."""
+    directory = Path(directory)
+    letters = {key: directory / f"{key}.txt" for key in ("A", "B", "C")}
+    existing = [p.exists() for p in letters.values()]
+    if all(existing):
+        return
+    if any(existing):
+        raise ValueError("A/B/C 分类文件不完整，请检查后重试")
+    groups = {key: set() for key in letters}
+    comments = {key: [] for key in letters}
+    for old, key in QUALITY_FILES.items():
+        lines, numbers = _read_numbers(directory / f"{old}.txt")
+        groups[key].update(numbers)
+        comments[key].extend(lines)
+    conflicts = (groups['A'] & groups['B']) | (groups['A'] & groups['C']) | (groups['B'] & groups['C'])
+    if conflicts:
+        raise ValueError("分类编号冲突：" + ", ".join(map(str, sorted(conflicts))))
+    legacy = [directory / f"{name}.txt" for name in QUALITY_FILES if (directory / f"{name}.txt").exists()]
+    if legacy:
+        backup = directory / "旧分类备份"
+        backup.mkdir(exist_ok=True)
+        for source in legacy:
+            target = backup / source.name
+            if target.exists() and target.read_bytes() != source.read_bytes():
+                raise ValueError(f"已有不同内容的旧分类备份：{target}")
+            if not target.exists():
+                shutil.copy2(source, target)
+    staged = []
+    try:
+        for key, path in letters.items():
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, prefix='.quality-', delete=False) as stream:
+                temp = Path(stream.name)
+                staged.append((temp, path))
+                stream.write(''.join(line + '\n' for line in comments[key] + [str(n) for n in sorted(groups[key])]))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temp, 0o644)
+        for temp, path in staged:
+            os.replace(temp, path)
+        for old in legacy:
+            old.unlink()
+    finally:
+        for temp, _ in staged:
+            temp.unlink(missing_ok=True)
 
 
 def save_episode_quality(bag_dir: Path, quality: str) -> Path:
@@ -82,12 +131,13 @@ def save_quality(directory: Path, episode: str, quality: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".quality.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        migrate_quality_lists(directory)
         contents = {}
-        for label in QUALITY_LABELS:
+        for label in ("A", "B", "C"):
             path = directory / f"{label}.txt"
             comments, numbers = _read_numbers(path)
             numbers.discard(number)
-            if label == quality:
+            if label == QUALITY_FILES[quality]:
                 numbers.add(number)
             contents[path] = "".join(
                 line + "\n" for line in comments + [str(n) for n in sorted(numbers)]
@@ -110,4 +160,4 @@ def save_quality(directory: Path, episode: str, quality: str) -> Path:
         finally:
             for temporary, _ in staged:
                 temporary.unlink(missing_ok=True)
-    return directory / f"{quality}.txt"
+    return directory / f"{QUALITY_FILES[quality]}.txt"

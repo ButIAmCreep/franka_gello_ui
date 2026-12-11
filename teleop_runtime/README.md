@@ -1,13 +1,9 @@
 # Teleop runtime
 
 `cli.py` 是统一 Operator 后端入口。它组合机械臂输入、手部输入、Operator
-控制协议和硬件协调器；默认仍是 GELLO 双臂与 MANUS/O30i 双手。
+控制协议和硬件协调器；使用 GELLO 双臂与 Franka Hand。
 
-Wuji 和 powderweighing 都是显式可选项。前者通过 `--hand-source wuji` 加载，
-后者只有传入 `--right-hand-strategy-config` 时才包装右手策略，因此不会改变
-默认 O30i 行为。Wuji 模式默认向本机 UDP 5602 发送只读 telemetry；可用
-`--disable-hand-telemetry` 关闭。采集进程是独立的，见
-`data_collection/README.md`。
+当前运行入口使用 GELLO 双臂和本地 Franka Hand 桥接。
 
 机械臂跟随调试日志 `ee_jitter.jsonl` 的文件写入、刷新和关闭由后台线程执行。
 控制循环只生成不可变的 JSON 快照，最多排队 256 行；队列满时丢弃新调试行，

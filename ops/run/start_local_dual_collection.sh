@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start the validated collector first, then the dual-FR3 GELLO operator UI.
 set -euo pipefail
+startup_started=$SECONDS
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 LOCAL_DUAL_SESSION_ID="${LOCAL_DUAL_SESSION_ID:-local-dual-$(id -u)-$$}"
@@ -48,9 +49,27 @@ if [[ -z "$DATA_ROOT" ]]; then
   printf '%s\n' "$DATA_ROOT" > "$SAVED_DATA_ROOT"
 fi
 [[ "$DATA_ROOT" == /* ]] || { echo "--data-root must be an absolute path." >&2; exit 2; }
+# Serialize combined launches before either branch starts. This also prevents
+# two simultaneous clicks from mistaking the other session's port for readiness.
+startup_lock_root="${XDG_CACHE_HOME:-$HOME/.cache}/franka-teleop/startup"
+mkdir -p -- "$startup_lock_root"
+exec {startup_lock_fd}>"$startup_lock_root/collection.lock"
+if ! flock -n "$startup_lock_fd"; then
+  echo "另一个采集会话正在启动或运行，请先关闭该会话。" >&2
+  exit 2
+fi
 export LOCAL_DUAL_DATA_ROOT_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/gello-dual-teleop/data-root"
 mkdir -p -- "$(dirname -- "$LOCAL_DUAL_DATA_ROOT_SETTINGS")"
 printf '%s\n' "$DATA_ROOT" > "$LOCAL_DUAL_DATA_ROOT_SETTINGS"
+active_collectors="$(docker ps --filter label=com.docker.compose.service=data-collection --format '{{.Names}}')"
+if [[ -n "$active_collectors" ]]; then
+  echo "Refusing to start a second data-collection instance: $active_collectors" >&2
+  exit 2
+fi
+if ss -H -ltn 'sport = :5592' | awk 'NF { found=1 } END { exit !found }'; then
+  echo "Collector control port 5592 is already in use; stop the existing session first." >&2
+  exit 2
+fi
 ACTIVE_CAMERA_PREVIEWS="$(docker ps \
   --filter label=com.docker.compose.service=camera-preview \
   --format '{{.Names}}')"
@@ -120,6 +139,8 @@ bash "$REPO_ROOT/ops/diagnostics/local_dual/check_udp_receive_buffers.sh"
 recording_pid=""
 teleop_pid=""
 pedal_pid=""
+startup_dir="$(mktemp -d "${TMPDIR:-/tmp}/franka-startup.XXXXXXXX")"
+export LOCAL_DUAL_STARTUP_DIR="$startup_dir"
 process_alive() {
   [[ -n "$1" ]] && ps -o stat= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { alive=1 } END { exit !alive }'
 }
@@ -144,6 +165,7 @@ cleanup() {
     (cd "$REPO_ROOT/docker" && docker compose stop --timeout 15 \
       franka-control teleop-control moveit-ik gello-bridge) || true
   fi
+  rm -rf -- "$startup_dir"
   exit "$status"
 }
 trap cleanup EXIT INT TERM HUP
@@ -151,11 +173,23 @@ trap cleanup EXIT INT TERM HUP
 setsid "$REPO_ROOT/ops/run/start_local_dual_recording.sh" \
   --data-root "$DATA_ROOT" &
 recording_pid=$!
+echo "[启动计时] 已启动采集准备：$((SECONDS - startup_started)) 秒"
+
+# Run the read-only teleop checks while cameras initialize. The teleop launcher
+# waits for this collector before it starts any controller or hand driver.
+setsid env LOCAL_DUAL_COLLECTOR_PID="$recording_pid" \
+  "$REPO_ROOT/ops/run/start_local_dual_teleop.sh" --supervised &
+teleop_pid=$!
+echo "[启动计时] 遥操作预检与相机准备并行：$((SECONDS - startup_started)) 秒"
 
 collector_ready=false
 for _ in $(seq 1 60); do
   if ! process_alive "$recording_pid"; then
     echo "Local dual collector exited before opening its UI control port." >&2
+    exit 1
+  fi
+  if ! process_alive "$teleop_pid"; then
+    echo "Local dual teleop exited during preflight; stopping collection startup." >&2
     exit 1
   fi
   if ss -H -ltn 'sport = :5592' | awk 'NF { found=1 } END { exit !found }'; then
@@ -168,12 +202,12 @@ if [[ "$collector_ready" != true ]]; then
   echo "Timed out waiting for the local dual collector on TCP 5592." >&2
   exit 1
 fi
+echo "[启动计时] 采集器控制端口就绪：$((SECONDS - startup_started)) 秒"
 
-setsid "$REPO_ROOT/ops/run/start_local_dual_teleop.sh" --supervised &
-teleop_pid=$!
 setsid env PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -m teleop_runtime.local_dual.foot_pedals &
 pedal_pid=$!
 echo "采集器和遥操作正在启动：左踏板开始录制，中踏板返回 Ready，右踏板结束录制；Ctrl-C 退出。"
+echo "[启动计时] 已启动遥操作进程：$((SECONDS - startup_started)) 秒；请等待界面 READY。"
 
 set +e
 wait -n "$teleop_pid" "$recording_pid" "$pedal_pid"

@@ -250,7 +250,18 @@ if [[ -n "${LOCAL_DUAL_ARCHIVE_VIDEO_PROFILE:-}" ]]; then
   esac
   # Check before launching cameras or robot-facing processes. The base runtime
   # image may not include these optional archive-only dependencies.
-  if ! docker run --rm --network none --entrypoint bash \
+  archive_image="${TELEOP_RUNTIME_IMAGE:-franka-upper-body-teleop:latest}"
+  archive_image_id="$(docker image inspect --format '{{.Id}}' "$archive_image")"
+  cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/franka-teleop/startup"
+  repo_key="$(printf '%s' "$REPO_ROOT" | sha256sum | cut -c1-16)"
+  if ! python3 "$REPO_ROOT/ops/diagnostics/local_dual/startup_cache.py" \
+      --stamp "$cache_root/archive-profile-$repo_key.stamp" \
+      --key "$archive_image_id" \
+      --file "$REPO_ROOT/ops/run/start_recording.sh" \
+      --file "$ARCHIVE_VIDEO_PROFILE" --file "$CAMERA_CONFIG" \
+      --tree "$REPO_ROOT/ros_ws/src/teleop_data_collector/teleop_data_collector" \
+      --tree "$REPO_ROOT/ros_ws/src/teleop_camera_bringup/config" \
+      -- docker run --rm --network none --entrypoint bash \
       --mount "type=bind,src=$REPO_ROOT,dst=/workspace/franka_upper_body_teleop,readonly" \
       --mount "type=bind,src=$CAMERA_CONFIG,dst=/tmp/camera_deployment.yaml,readonly" \
       "${TELEOP_RUNTIME_IMAGE:-franka-upper-body-teleop:latest}" -lc \

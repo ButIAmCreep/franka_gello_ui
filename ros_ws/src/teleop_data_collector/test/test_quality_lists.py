@@ -13,12 +13,13 @@ def test_lists_preserve_numbers_expand_ranges_and_move_rating(tmp_path):
     (tmp_path / "一般.txt").write_text("# 已有分类\n222-224\nepisode226\n", encoding="utf-8")
     save_quality(tmp_path, "episode223", "优等")
     save_quality(tmp_path, "episode223", "优等")
-    assert (tmp_path / "优等.txt").read_text() == "223\n"
-    assert (tmp_path / "一般.txt").read_text() == "# 已有分类\n222\n224\n226\n"
+    assert (tmp_path / "A.txt").read_text() == "223\n"
+    assert (tmp_path / "B.txt").read_text() == "# 已有分类\n222\n224\n226\n"
+    assert (tmp_path / "旧分类备份/一般.txt").exists()
     save_quality(tmp_path, "episode223", "报错")
-    assert (tmp_path / "优等.txt").read_text() == ""
-    assert (tmp_path / "报错.txt").read_text() == "223\n"
-    assert all((tmp_path / f"{label}.txt").exists() for label in QUALITY_LABELS)
+    assert (tmp_path / "A.txt").read_text() == ""
+    assert (tmp_path / "C.txt").read_text() == "223\n"
+    assert all((tmp_path / f"{label}.txt").exists() for label in ('A', 'B', 'C'))
 
 
 def test_failed_staging_preserves_original_lists_and_can_retry(tmp_path, monkeypatch):
@@ -36,8 +37,8 @@ def test_failed_staging_preserves_original_lists_and_can_retry(tmp_path, monkeyp
     assert not list(tmp_path.glob(".quality-*"))
     monkeypatch.setattr(quality_lists.os, "fsync", original)
     save_quality(tmp_path, "episode7", "优等")
-    assert (tmp_path / "优等.txt").read_text() == "7\n"
-    assert (tmp_path / "一般.txt").read_text() == ""
+    assert (tmp_path / "A.txt").read_text() == "7\n"
+    assert (tmp_path / "B.txt").read_text() == ""
 
 
 def test_malformed_existing_list_is_not_overwritten(tmp_path):
@@ -46,7 +47,16 @@ def test_malformed_existing_list_is_not_overwritten(tmp_path):
     with pytest.raises(ValueError, match="格式无效"):
         save_quality(tmp_path, "episode1", "优等")
     assert path.read_text() == "invalid\n"
-    assert not (tmp_path / "优等.txt").exists()
+    assert not (tmp_path / "A.txt").exists()
+
+
+def test_migration_rejects_conflicting_legacy_lists(tmp_path):
+    (tmp_path / '优等.txt').write_text('2\n')
+    (tmp_path / '一般.txt').write_text('2\n')
+    with pytest.raises(ValueError, match='分类编号冲突'):
+        save_quality(tmp_path, 'episode3', '优等')
+    assert not (tmp_path / 'A.txt').exists()
+    assert (tmp_path / '优等.txt').read_text() == '2\n'
 
 
 class Recorder:
@@ -107,7 +117,7 @@ def test_controller_quality_keeps_validation_and_rejects_stale_episode(tmp_path)
     controller.stop()
     with pytest.raises(ValueError, match="编号已变化"):
         controller.rate_quality("episode1", "报错")
-    assert (tmp_path / "数据分类/报错.txt").read_text() == ""
+    assert (tmp_path / "数据分类/C.txt").read_text() == ""
 
 
 @pytest.mark.parametrize("via_button", [True, False])
@@ -119,8 +129,8 @@ def test_discard_records_number_and_keeps_bag(tmp_path, via_button):
     status = controller.discard() if via_button else controller.rate_quality("episode1", "放弃")
     assert status["quality"] == "放弃" and status["state"] == "DISCARDED"
     assert (tmp_path / "episode1").is_dir()
-    assert (tmp_path / "数据分类/一般.txt").read_text() == ""
-    assert (tmp_path / "数据分类/放弃.txt").read_text() == "1\n"
+    assert (tmp_path / "数据分类/B.txt").read_text() == ""
+    assert (tmp_path / "数据分类/C.txt").read_text() == "1\n"
 
 
 def test_quality_command_over_tcp_reports_save_error_and_retries(tmp_path):
@@ -147,7 +157,7 @@ def test_quality_command_over_tcp_reports_save_error_and_retries(tmp_path):
             response = send({"episode": "episode1", "quality": "报错"})
             assert response["id"] == 9 and response["ok"]
             assert response["result"]["quality"] == "报错"
-            assert (tmp_path / "数据分类/报错.txt").read_text() == "1\n"
+            assert (tmp_path / "数据分类/C.txt").read_text() == "1\n"
     finally:
         server.shutdown()
         server.server_close()

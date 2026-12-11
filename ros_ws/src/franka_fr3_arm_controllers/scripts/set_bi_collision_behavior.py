@@ -14,7 +14,7 @@ from franka_msgs.srv import SetFullCollisionBehavior
 # a session. Using one set of values for both phases makes the behavior
 # uniform and predictable.
 LOWER_TORQUE = [40.0, 40.0, 36.0, 36.0, 32.0, 28.0, 24.0]
-UPPER_TORQUE = [60.0, 60.0, 50.0, 50.0, 45.0, 40.0, 35.0]
+UPPER_TORQUE = [90.0, 90.0, 75.0, 75.0, 67.5, 60.0, 52.5]
 LOWER_FORCE = [30.0, 30.0, 30.0, 30.0, 30.0, 30.0]
 UPPER_FORCE = [50.0, 50.0, 50.0, 50.0, 50.0, 50.0]
 

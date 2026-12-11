@@ -120,8 +120,8 @@ class QualityDialog(QDialog):
         layout.addWidget(QLabel("请选择数据质量，点击后保存："))
         row = QHBoxLayout()
         self.buttons: dict[str, QPushButton] = {}
-        for label in ("优等", "一般", "报错", "放弃"):
-            button = QPushButton(label)
+        for label, display in (("优等", "A"), ("一般", "B"), ("放弃", "C")):
+            button = QPushButton(display)
             button.setMinimumHeight(48)
             button.setAutoDefault(False)
             button.setFocusPolicy(Qt.NoFocus)
@@ -149,7 +149,8 @@ class QualityDialog(QDialog):
             if len(details) > 4:
                 text += f"\n另有 {len(details) - 4} 条信息，详见采集日志。"
         if status.get("quality"):
-            text += f"\n当前评价：{status['quality']}"
+            display = {"优等": "A", "一般": "B", "报错": "C", "放弃": "C"}.get(status['quality'], status['quality'])
+            text += f"\n当前评价：{display}"
         self.result_label.setText(text)
         self.set_available(bool(status.get("can_rate_quality")))
 
@@ -685,7 +686,7 @@ class OperatorWindow(QMainWindow):
         )
 
     def _selected_task(self) -> str:
-        return str(self.task_selector.currentData())
+        return str(self.task_selector.currentData()) if self.task_selector else DEFAULT_OPERATOR_TASK
 
     def _confirm_capture_ready(self) -> None:
         if self.ready_capture_dialog is not None:

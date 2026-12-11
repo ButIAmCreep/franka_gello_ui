@@ -133,7 +133,7 @@ def test_record_home_sends_per_side_command_only_while_arm_is_stopped(tmp_path):
         window.close()
 
     assert sent == [
-        ("capture_home", {"side": "left", "task": "powder_weighing"})
+        ("capture_home", {"side": "left", "task": "ice_cream"})
     ]
     assert "stop the right arm first" in window.feedback.toPlainText()
 
@@ -151,7 +151,7 @@ def test_task_selection_drives_home_and_ready_to_home(tmp_path):
             (command, arguments or {})
         )
         window.task_selector.setCurrentIndex(
-            window.task_selector.findData("bean_picking")
+            window.task_selector.findData("ice_cream")
         )
         window._shortcut_home("both")
         window.ready_to_home_button.setEnabled(True)
@@ -165,8 +165,8 @@ def test_task_selection_drives_home_and_ready_to_home(tmp_path):
         window.close()
 
     assert sent == [
-        ("home_arm", {"side": "both", "task": "bean_picking"}),
-        ("ready_to_home", {"task": "bean_picking"}),
+        ("home_arm", {"side": "both", "task": "ice_cream"}),
+        ("ready_to_home", {"task": "ice_cream"}),
     ]
 
 

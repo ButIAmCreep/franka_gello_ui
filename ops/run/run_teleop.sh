@@ -72,7 +72,7 @@ fi
 echo "RUN_DIR=$RUN_DIR"
 
 ARM_ARGS=(--arm-source gello --gello-config "$REPO_ROOT/config/modes/gello.yaml")
-HAND_ARGS=(--hand-source manus --hand-debug-log "$RUN_DIR/hand_fidelity.jsonl")
+HAND_ARGS=(--hand-source none)
 for argument in "$@"; do
   if [[ "$argument" == "--arm-source" || "$argument" == --arm-source=* ]]; then
     ARM_ARGS=()
@@ -90,10 +90,16 @@ export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
 # and dies first on Ctrl-C, orphaning python into the background where it
 # cannot restore the terminal (tcsetattr EIO -> hidden cursor, stuck cbreak).
 # With exec, python owns the foreground and cleanup completes properly.
-CONDA_BASE="$(conda info --base)"
+if [[ "${CONDA_EXE:-}" == */bin/conda && -x "${CONDA_EXE%/bin/conda}/bin/python" ]]; then
+  CONDA_BASE="${CONDA_EXE%/bin/conda}"
+else
+  CONDA_BASE="$(conda info --base)"
+fi
 # shellcheck disable=SC1091
-source "$CONDA_BASE/etc/profile.d/conda.sh"
-conda activate "$TELEOP_CONDA_ENV"
+if [[ "${CONDA_DEFAULT_ENV:-}" != "$TELEOP_CONDA_ENV" || "$(command -v python)" != "${CONDA_PREFIX:-}/bin/python" ]]; then
+  source "$CONDA_BASE/etc/profile.d/conda.sh"
+  conda activate "$TELEOP_CONDA_ENV"
+fi
 # The backend imports the repository's PICO adapter even in GELLO mode.
 export PYTHONPATH="$REPO_ROOT:$REPO_ROOT/adapters/pico/src:$REPO_ROOT/ros_ws/src/teleop_core${PYTHONPATH:+:$PYTHONPATH}"
 exec taskset -c "$HOUSEKEEPING_CPUSET" python -m teleop_runtime.cli \

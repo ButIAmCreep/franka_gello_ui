@@ -91,6 +91,7 @@ def build_runtime_config() -> dict:
     result = {
         "left": baseline_left,
         "right": right,
+        "smoothing_time_constant": proposal.get("smoothing_time_constant", 0.2),
     }
     for key in (
         "baudrate",

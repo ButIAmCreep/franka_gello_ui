@@ -92,7 +92,7 @@ if ! python3 -c 'import yaml' >/dev/null 2>&1; then
 fi
 
 PYTHONPATH="$REPO_ROOT:$REPO_ROOT/adapters/pico/src" \
-  python3 "$REPO_ROOT/ops/diagnostics/local_dual/prepare_runtime_config.py"
+  bash "$REPO_ROOT/ops/run/prepare_local_dual_runtime.sh"
 
 mapfile -t CHECKS < <(python3 - "$REPO_ROOT" <<'PY'
 from pathlib import Path

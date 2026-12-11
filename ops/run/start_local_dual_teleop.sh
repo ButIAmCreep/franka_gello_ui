@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start the local dual-FR3 GELLO teleop and verified right Franka Hand bridge.
 set -euo pipefail
+startup_started=$SECONDS
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 LOCAL_DUAL_SESSION_ID="${LOCAL_DUAL_SESSION_ID:-local-dual-$(id -u)-$$}"
@@ -48,7 +49,7 @@ done
   sha256sum --check config/local_dual/left-baseline/SHA256SUMS
 )
 PYTHONPATH="$REPO_ROOT:$REPO_ROOT/adapters/pico/src" \
-  python3 "$REPO_ROOT/ops/diagnostics/local_dual/prepare_runtime_config.py"
+  bash "$REPO_ROOT/ops/run/prepare_local_dual_runtime.sh"
 
 mapfile -t DEPLOYMENT < <(PYTHONPATH="$REPO_ROOT:$REPO_ROOT/adapters/pico/src" python3 - "$REPO_ROOT" <<'PY'
 from pathlib import Path
@@ -102,6 +103,7 @@ fi
 PYTHONPATH="$REPO_ROOT:$REPO_ROOT/adapters/pico/src" python3 "$REPO_ROOT/ops/diagnostics/local_dual/preflight.py" \
   --config "$REPO_ROOT/config/local_dual/devices.yaml"
 "$REPO_ROOT/ops/run/preflight.sh" --arms-only --skip-gello
+echo "[启动计时] 遥操作配置和只读预检：$((SECONDS - startup_started)) 秒"
 
 runtime_image="${TELEOP_RUNTIME_IMAGE:-franka-upper-body-teleop:latest}"
 if ! docker image inspect "$runtime_image" >/dev/null 2>&1; then
@@ -157,6 +159,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# The combined launcher starts us early for read-only preflight. Standalone
+# teleop keeps its existing behavior. No hardware service starts before here.
+if [[ -n "${LOCAL_DUAL_COLLECTOR_PID:-}" ]]; then
+  bash "$REPO_ROOT/ops/run/wait_local_dual_collector.sh" "$LOCAL_DUAL_COLLECTOR_PID"
+fi
+
 export FRANKA_ROBOT_CONFIG=/workspace/franka_upper_body_teleop/config/local_dual/workcell-dual.yaml
 export MOVEIT_LEFT_ROBOT_IP="$LEFT_FRANKA_IP"
 export MOVEIT_RIGHT_ROBOT_IP="$RIGHT_FRANKA_IP"
@@ -188,6 +196,7 @@ setsid env \
     -e LOCAL_DUAL_HAND_SECRET=/workspace/franka_upper_body_teleop/config/local_dual/hand.secret \
     tools /workspace/franka_upper_body_teleop/ops/run/run_local_franka_hand_container.sh &
 hand_pid=$!
+echo "[启动计时] 控制器已启动，正在等待夹爪反馈：$((SECONDS - startup_started)) 秒"
 
 hand_ready=false
 for _ in $(seq 1 40); do
@@ -214,6 +223,7 @@ setsid "$REPO_ROOT/ops/run/run_operator.sh" \
   --local-right-gripper-secret "$REPO_ROOT/config/local_dual/hand.secret" \
   --hand-source none &
 operator_pid=$!
+echo "[启动计时] 夹爪桥就绪，已启动操作界面：$((SECONDS - startup_started)) 秒"
 
 echo "Dual FR3 teleop is live. Press Ctrl-C here to stop the teleop, hand bridge and controllers."
 set +e

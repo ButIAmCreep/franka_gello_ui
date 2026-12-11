@@ -124,6 +124,7 @@ class DualFr3HardwareTeleop:
                     ),
                     max_target_velocity=max_target_velocity,
                     nominal_dt=self.dt,
+                    smoothing_time_constant=getattr(arm_source, "smoothing_time_constant", 0.0),
                     joint_limit_margin=(
                         limit_margin_by_side.get(side, np.zeros(7, dtype=float))
                         if isinstance(limit_margin_by_side, dict)

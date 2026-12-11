@@ -95,7 +95,7 @@ teleop_data_collector:
         topic: /devices/orbbec_left/cameras/wrist_left/color/image_h264
         type: foxglove_msgs/msg/CompressedVideo
         min_frequency_hz: 25.0
-        max_gap_ms: 105.0
+        max_gap_ms: 300.0
       archive_head_depth_rvl:
         topic: /devices/orbbec_head/cameras/head/depth/image_raw/compressedDepth
         type: sensor_msgs/msg/CompressedImage
@@ -105,7 +105,7 @@ teleop_data_collector:
         topic: /devices/orbbec_right/cameras/wrist_right/color/image_h264
         type: foxglove_msgs/msg/CompressedVideo
         min_frequency_hz: 25.0
-        max_gap_ms: 105.0
+        max_gap_ms: 300.0
     static_topics:
       archive_left_source:
         topic: /devices/gello_left/action/source

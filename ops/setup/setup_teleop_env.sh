@@ -13,10 +13,5 @@ else
 fi
 
 conda run --name "${environment}" python -m pip install \
-  "${repo}/vendor/xrobotoolkit_sdk"
-
-conda run --name "${environment}" python -m pip install \
   -e "${repo}/ros_ws/src/teleop_core" \
-  -e "${repo}/adapters/pico" \
-  -e "${repo}/adapters/vive" \
-  -e "${repo}/adapters/manus/python"
+  -e "${repo}/adapters/pico"

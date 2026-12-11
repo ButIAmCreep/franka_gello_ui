@@ -4,11 +4,9 @@ from __future__ import annotations
 
 
 OPERATOR_TASKS = {
-    "powder_weighing": "粉末称量",
-    "assembly": "装配",
-    "bean_picking": "夹豆",
+    "ice_cream": "挖冰淇淋",
 }
-DEFAULT_OPERATOR_TASK = "powder_weighing"
+DEFAULT_OPERATOR_TASK = "ice_cream"
 
 
 def require_operator_task(value: object) -> str:

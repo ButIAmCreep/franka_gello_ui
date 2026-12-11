@@ -187,12 +187,12 @@ def test_home_moves_wuji_hand_only_after_arm_home_succeeds():
     notifications = []
     teleop._notify = notifications.append
 
-    teleop._start_reset("left", "assembly")
+    teleop._start_reset("left", "ice_cream")
     teleop.reset_thread.join(timeout=1.0)
     teleop._service_reset()
 
     assert order == [
-        ("arms", "left", "assembly"),
+        ("arms", "left", "ice_cream"),
         ("hands", {"left": target}),
     ]
     assert "arms settled, Wuji hands are now moving" in notifications[-1]
@@ -228,10 +228,10 @@ def test_ready_to_home_disengages_and_invokes_selected_task():
     teleop.active_preset = None
     teleop._notify = lambda _message: None
 
-    teleop._start_ready_operation("trajectory", "assembly")
+    teleop._start_ready_operation("trajectory", "ice_cream")
     teleop.reset_thread.join(timeout=1.0)
 
-    assert invoked == ["assembly"]
+    assert invoked == ["ice_cream"]
     assert disabled == ["Ready trajectory"]
     assert teleop.reset_outcome == [(True, "played")]
 
@@ -291,12 +291,12 @@ def test_capture_home_records_only_the_selected_stopped_arm():
     teleop.capture_thread.join(timeout=1.0)
     teleop._service_capture_home()
 
-    assert invoked == [("left", "powder_weighing")]
+    assert invoked == [("left", "ice_cream")]
     assert activation_changes == [("left", False, "arm")]
     assert teleop.capture_thread is None
     assert notifications == [
-        "left: recording current measured joints as 粉末称量 Home",
-        "left 粉末称量 Home capture done: saved",
+        "left: recording current measured joints as 挖冰淇淋 Home",
+        "left 挖冰淇淋 Home capture done: saved",
     ]
 
 
@@ -320,12 +320,12 @@ def test_capture_home_records_same_side_wuji_hand_feedback():
         },
     )()
 
-    teleop._start_capture_home("left", "bean_picking")
+    teleop._start_capture_home("left", "ice_cream")
     teleop.capture_thread.join(timeout=1.0)
     teleop._service_capture_home()
 
-    assert saved == [("bean_picking", "left", target)]
-    assert "夹豆 Home capture done" in notifications[-1]
+    assert saved == [("ice_cream", "left", target)]
+    assert "挖冰淇淋 Home capture done" in notifications[-1]
 
 
 def test_finishing_preset_resumes_through_a_fresh_gello_anchor():

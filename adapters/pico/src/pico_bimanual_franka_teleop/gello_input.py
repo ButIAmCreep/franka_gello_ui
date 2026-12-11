@@ -37,6 +37,7 @@ class GelloConfig:
     stale_timeout: float
     max_joint_jump: float
     max_target_velocity: float
+    smoothing_time_constant: float = 0.0
 
 
 def _seven_signs(value, field: str) -> tuple[int, ...]:
@@ -93,7 +94,7 @@ def load_gello_config(path: str | Path) -> GelloConfig:
         "max_joint_jump",
         "max_target_velocity",
     }
-    if not isinstance(raw, dict) or set(raw) != required:
+    if not isinstance(raw, dict) or set(raw).difference(required | {"smoothing_time_constant"}) or not required.issubset(raw):
         raise ValueError(f"GELLO config keys must be exactly {sorted(required)}")
 
     def side_config(side: str) -> GelloSideConfig:
@@ -151,7 +152,11 @@ def load_gello_config(path: str | Path) -> GelloConfig:
     }
     if any(value <= 0 for value in numeric.values()) or int(raw["baudrate"]) <= 0:
         raise ValueError("GELLO timing, limits, and baudrate must be positive")
+    smoothing = float(raw.get("smoothing_time_constant", 0.0))
+    if not np.isfinite(smoothing) or smoothing < 0:
+        raise ValueError("smoothing_time_constant must be finite and nonnegative")
     return GelloConfig(
+        smoothing_time_constant=smoothing,
         left=side_config("left"),
         right=side_config("right"),
         baudrate=int(raw["baudrate"]),
@@ -455,6 +460,7 @@ class DualGelloJointInput:
             for side in SIDES
         }
         self.max_target_velocity = config.max_target_velocity
+        self.smoothing_time_constant = config.smoothing_time_constant
         self.joint_sensitivity = {
             side: np.asarray(
                 getattr(config, side).joint_sensitivity, dtype=float
